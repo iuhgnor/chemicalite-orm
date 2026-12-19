@@ -1,12 +1,29 @@
 # ChemicaLite ORM
 
-## Installation and development environment
+## Installation
 
-The project uses [pixi](https://pixi.sh/) to manage its environment. Its dependencies include `chemicalite`, a native library distributed only through conda-forge.
+`chemicalite-orm` is a Python package, but its `chemicalite` SQLite extension is distributed only through conda-forge. A pip-only environment is not sufficient: create a conda or pixi environment that includes ChemicaLite and a compatible RDKit build, then install the ORM.
 
-The Python package declares RDKit and SQLAlchemy as dependencies, but `pip install chemicalite-orm` cannot install the ChemicaLite SQLite extension itself. Install ChemicaLite from conda-forge (or use the pixi environment below) before opening a database connection.
+### Install from PyPI
 
 ```bash
+conda create -n chem-orm -c conda-forge \
+  python=3.12 rdkit=2024.9.6 chemicalite=2024.05.1 sqlalchemy pip
+conda activate chem-orm
+pip install chemicalite-orm
+```
+
+`mamba` or `micromamba` can replace `conda`. The RDKit and ChemicaLite versions above are the verified combination; choose another Python build by changing `python=` to a supported version from 3.9 to 3.13. Installing these native dependencies from conda-forge before the pip step keeps pip from selecting an incompatible RDKit build.
+
+The current PyPI release is 0.2.0. The 0.3.0 generic-substructure API documented below is on `main`; use the development environment below to install it from source until 0.3.0 is published.
+
+### Development environment
+
+The project uses [pixi](https://pixi.sh/) to pin the tested environment:
+
+```bash
+git clone https://github.com/iuhgnor/chemicalite-orm.git
+cd chemicalite-orm
 pixi install -e test
 pixi run -e test pytest
 ```
