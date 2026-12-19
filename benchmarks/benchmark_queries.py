@@ -13,7 +13,7 @@ import time
 from pathlib import Path
 
 from rdkit import Chem
-from sqlalchemy import create_engine, event, func, select, text
+from sqlalchemy import LargeBinary, bindparam, create_engine, event, func, select, text
 from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column
 
 from chemicalite_orm.search import enable_chem_search
@@ -53,11 +53,14 @@ def main():
     args = parser.parse_args()
 
     rows = []
+    target_mols = []
     with gzip.open(args.csv, "rt", encoding="utf-8") as handle:
         for line in csv.DictReader(handle):
             smiles = line["smiles"]
-            if Chem.MolFromSmiles(smiles) is not None:
+            mol = Chem.MolFromSmiles(smiles)
+            if mol is not None:
                 rows.append(smiles)
+                target_mols.append(mol)
             if len(rows) >= args.limit:
                 break
     print(f"molecules: {len(rows)}; repeat: {args.repeat}; RDKit: {Chem.rdBase.rdkitVersion}")
@@ -128,6 +131,60 @@ def main():
             print(
                 f"SUB {query!r:12} n={len(new):4} baseline={old_ms:8.2f} ms "
                 f"optimized={new_ms:8.2f} ms speedup={old_ms / new_ms:5.2f}x"
+            )
+
+        print("\nGeneric substructure (all matches, ordered by id)")
+        no_degree = Chem.AdjustQueryParameters()
+        no_degree.adjustDegree = False
+        generic_queries = [
+            ("amide default", "*c1cccc(NC(=O)*)n1", True),
+            ("amide no degree", "*c1cccc(NC(=O)*)n1", no_degree),
+            ("methoxy", "COC", True),
+            ("ethanol", "CCO", True),
+        ]
+        for label, query, adjust in generic_queries:
+            mol = Chem.MolFromSmiles(query)
+            parameters = (
+                Chem.AdjustQueryParameters() if adjust is True else adjust
+            )
+            adjusted = Chem.AdjustQueryProperties(
+                Chem.Mol(mol), parameters
+            )
+            new_stmt = (
+                Compound.has_substructure(query, adjust=adjust)
+                .order_by(Compound.id)
+            )
+            query_blob = bindparam(
+                "_benchmark_generic_query",
+                value=adjusted.ToBinary(),
+                type_=LargeBinary,
+                unique=True,
+            )
+            old_stmt = (
+                select(Compound)
+                .where(
+                    func.mol_is_substruct(
+                        Compound.molecule,
+                        func.mol_from_binary_mol(query_blob),
+                    )
+                )
+                .order_by(Compound.id)
+            )
+            old, old_ms, new, new_ms = measure_pair(
+                lambda: session.scalars(old_stmt).all(),
+                lambda: session.scalars(new_stmt).all(),
+                args.repeat,
+            )
+            assert [row.id for row in old] == [row.id for row in new], label
+            expected = [
+                index
+                for index, target in enumerate(target_mols, 1)
+                if target.HasSubstructMatch(adjusted)
+            ]
+            assert [row.id for row in new] == expected, label
+            print(
+                f"GEN {label:18} n={len(new):4} full_scan={old_ms:8.2f} ms "
+                f"api={new_ms:8.2f} ms speedup={old_ms / new_ms:5.2f}x"
             )
 
         queries = [

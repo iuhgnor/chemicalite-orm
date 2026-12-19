@@ -1870,6 +1870,7 @@ packages:
 - pypi: ./
   name: chemicalite-orm
   requires_dist:
+  - rdkit>=2024.9.6,<2024.9.7
   - sqlalchemy>=2.0,<3
   - pytest>=8,<9 ; extra == 'test'
-  requires_python: '>=3.9'
+  requires_python: '>=3.9,<3.14'

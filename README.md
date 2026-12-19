@@ -17,7 +17,9 @@ For an interactive session:
 pixi run -e default python
 ```
 
-`pixi.toml` declares the RDKit, ChemicaLite and Python constraints. The current test environment has been verified with Python 3.12, SQLAlchemy 2.1, RDKit 2024.09 and ChemicaLite 2024.05.
+`pixi.toml` declares the RDKit, ChemicaLite and Python constraints. The package metadata declares Python 3.9–3.13 and RDKit 2024.9.6. The verified test environment uses Python 3.12.16, SQLAlchemy 2.1.10, RDKit 2024.9.6 and ChemicaLite 2024.05.1. RDKit is intentionally kept on the 2024.9 release series because ChemicaLite 2024.05.1's current conda-forge builds are linked against `librdkit >=2024.9.6,<2024.9.7.0a0`. A dependency-only pixi solve succeeds for Python 3.9 and 3.13; the test suite is run on Python 3.12.
+
+ChemicaLite 2024.05.1 provides conda-forge builds for Linux x86_64 and macOS x86_64/arm64. There is no native Windows build, so Windows users need WSL2.
 
 ## Usage
 
@@ -110,6 +112,35 @@ stmt = select(Compound).where(Compound.has_substructure("c1ccccc1"))
 
 Condition objects support chaining `.where()`, `.order_by()`, `.limit()`, `.offset()` and `.options()`. Use `.select()` to get the full SQLAlchemy `Select`.
 
+#### Generic atoms and adjustable query properties
+
+`has_substructure()` also accepts an RDKit `Mol` (including one built with `Chem.MolFromSmarts()` or `Chem.MolFromMolBlock()`) and can adjust query properties before matching:
+
+```python
+from rdkit import Chem
+
+# In a SMILES string, "*" is a dummy atom rather than a generic wildcard.
+# adjust=True applies RDKit's default AdjustQueryProperties() settings.
+query = Chem.MolFromSmiles("*c1cccc(NC(=O)*)n1")
+matches = session.scalars(
+    Compound.has_substructure(query, adjust=True).order_by(Compound.id)
+).all()
+
+# Customize the query: here, do not add the default degree constraints.
+params = Chem.AdjustQueryParameters()
+params.adjustDegree = False
+matches = session.scalars(
+    Compound.has_substructure(query, adjust=params).order_by(Compound.id)
+).all()
+```
+
+- `adjust=None` (the default) preserves the previous, unadjusted matching behavior; `adjust=False` is equivalent.
+- `adjust=True` applies RDKit's default `AdjustQueryParameters()`.
+- `adjust=Chem.AdjustQueryParameters(...)` applies the configured options, including generic atoms/bonds, degree constraints, and ring constraints. See the [RDKit `AdjustQueryProperties` documentation](https://www.rdkit.org/docs/source/rdkit.Chem.rdmolops.html#rdkit.Chem.rdmolops.AdjustQueryProperties).
+- The caller's RDKit molecule is not modified. The query is adjusted and serialized once in Python, then sent to SQLite as a single binary bound parameter reused by the index prefilter and the exact `mol_is_substruct` check.
+
+`has_substructure()` does not expose RDKit's `SubstructMatchParameters`, so chirality and other post-match filters are not configurable yet.
+
 ### 4. Similarity search
 
 ```python
@@ -163,6 +194,19 @@ Each query includes SQL execution and ORM object loading. The baseline and the n
 | `c1ccncc1` | 913 | 90.03 | 89.43 | 1.01× |
 
 Substructure search keeps its original execution path; the change only makes the query directly chainable. Performance is flat within measurement variation.
+
+**Generic substructure search (all matches, ordered by id)**
+
+The generic cases were added after the tables above and recorded in a follow-up run of the updated script on the same machine and data (load and index construction took 6195 ms). They compare `has_substructure()` with an unindexed full scan using `mol_is_substruct()`. Both paths are checked against RDKit's `HasSubstructMatch(adjusted)` for the same adjusted query, so the comparison measures the index prefilter rather than a change to matching semantics.
+
+| Query | Matches | Full scan ms | New API ms | Speedup |
+|---|---:|---:|---:|---:|
+| amide, default adjustment | 0 | 260.17 | 6.34 | 41.01× |
+| amide, `adjustDegree=False` | 14 | 234.24 | 5.87 | 39.91× |
+| methoxy | 2374 | 330.30 | 282.16 | 1.17× |
+| ethanol | 2257 | 364.63 | 268.19 | 1.36× |
+
+The amide pattern is `*c1cccc(NC(=O)*)n1`. With RDKit's default degree constraints it matches no rows in this sample; disabling degree adjustment finds 14. The largest gains here come from selective queries where the fingerprint index avoids most exact checks. Broad patterns with thousands of matches are only slightly faster because verifying many candidates dominates. These figures measure the benefit of the index for adjusted queries; they are not a speedup over the original SMILES-only API.
 
 **Similarity search (all matches, ordered by id)**
 

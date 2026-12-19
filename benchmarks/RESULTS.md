@@ -19,6 +19,19 @@ Method: `benchmarks/benchmark_queries.py --limit 5000 --repeat 5`. Each query in
 
 Substructure search keeps its original execution path; the change only makes the query directly chainable. Performance is flat within measurement variation.
 
+## Generic substructure search (all matches, ordered by id)
+
+These cases were added after the tables above and recorded in a follow-up run of the updated script on the same machine and data (load and index construction took 6195 ms). They compare `has_substructure()` with an unindexed full scan using `mol_is_substruct()`. Both paths are checked against RDKit's `HasSubstructMatch(adjusted)` for the same adjusted query, so the comparison measures the index prefilter rather than a change to matching semantics.
+
+| Query | Matches | Full scan ms | New API ms | Speedup |
+|---|---:|---:|---:|---:|
+| amide, default adjustment | 0 | 260.17 | 6.34 | 41.01× |
+| amide, `adjustDegree=False` | 14 | 234.24 | 5.87 | 39.91× |
+| methoxy | 2374 | 330.30 | 282.16 | 1.17× |
+| ethanol | 2257 | 364.63 | 268.19 | 1.36× |
+
+The amide pattern is `*c1cccc(NC(=O)*)n1`. With RDKit's default degree constraints it matches no rows in this sample; disabling degree adjustment finds 14. The largest gains here come from selective queries where the fingerprint index avoids most exact checks. Broad patterns with thousands of matches are only slightly faster because verifying many candidates dominates. These figures measure the benefit of the index for adjusted queries; they are not a speedup over the original SMILES-only API.
+
 ## Similarity search (all matches, ordered by id)
 
 | Query | Threshold | Matches | Baseline ms | New API ms | Speedup |

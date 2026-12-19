@@ -4,16 +4,16 @@ build-backend = "hatchling.build"
 
 [project]
 name = "chemicalite-orm"
-version = "0.2.0"
+version = "0.3.0"
 description = "SQLAlchemy ORM helpers for the ChemicaLite SQLite extension (RDKit)"
 readme = "README.md"
-requires-python = ">=3.9"
+requires-python = ">=3.9,<3.14"
 license = { text = "MIT" }
 authors = [
     { name = "ronghui", email = "1477180107@qq.com" },
 ]
 dependencies = [
-    "rdkit>=2024.9.6,<2025",
+    "rdkit>=2024.9.6,<2024.9.7",
     "SQLAlchemy>=2.0,<3",
 ]
 

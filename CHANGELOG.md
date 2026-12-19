@@ -1,5 +1,32 @@
 # Changelog
 
+## 0.3.0 — 2026-12-19
+
+### Added
+
+- `has_substructure()` accepts RDKit query molecules, including SMARTS and
+  MolBlock queries, in addition to SMILES strings.
+- `adjust=True` applies RDKit's default `AdjustQueryProperties()` settings;
+  `adjust=Chem.AdjustQueryParameters(...)` exposes generic atoms/bonds,
+  degree constraints, ring constraints, and the other RDKit query options.
+- Regression and differential tests covering the RDKit blog's generic query
+  examples, prefilter soundness, and query validation.
+- A generic-substructure benchmark case comparing the indexed API with an
+  unindexed exact scan, with results documented for both query tuning modes.
+
+### Changed
+
+- Substructure queries are parsed and adjusted once in Python, then sent to
+  SQLite as a single binary bound parameter shared by the prefilter and exact
+  match. Existing queries keep their previous, unadjusted semantics.
+- Python support is declared as 3.9–3.13 and RDKit is constrained to the
+  2024.9.6 ABI used by ChemicaLite 2024.05.1; pixi pins the verified versions.
+
+### Notes
+
+- Chirality and other `SubstructMatchParameters` options are not exposed yet:
+  ChemicaLite's `mol_is_substruct()` accepts only the molecule and query.
+
 ## 0.2.0 — 2026-12-19
 
 ### Added

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, Union
 
 from sqlalchemy import LargeBinary, Select, bindparam, column, event, func, select, table, text
 from sqlalchemy.orm import DeclarativeBase
@@ -20,6 +20,43 @@ def _query_bfp(fingerprint, bits: int) -> bytes:
     for bit in fingerprint.GetOnBits():
         payload[bit // 8] |= 1 << (bit % 8)
     return b"BFP\0" + bytes(payload)
+
+
+def _prepare_substructure_query(
+    query: Union[str, Chem.Mol],
+    adjust: Union[bool, Chem.AdjustQueryParameters, None],
+) -> Chem.Mol:
+    """Parse a SMILES string or copy an RDKit query and apply query tuning."""
+    if isinstance(query, str):
+        if not query:
+            raise TypeError(
+                "submol_smiles must be a non-empty SMILES string or an RDKit Mol"
+            )
+        query_mol = Chem.MolFromSmiles(query)
+        if query_mol is None:
+            raise ValueError(f"invalid SMILES: {query!r}")
+    elif isinstance(query, Chem.Mol):
+        query_mol = query
+    else:
+        raise TypeError(
+            "submol_smiles must be a non-empty SMILES string or an RDKit Mol"
+        )
+
+    if adjust is None or adjust is False:
+        return query_mol
+    if adjust is True:
+        parameters = Chem.AdjustQueryParameters()
+    elif isinstance(adjust, Chem.AdjustQueryParameters):
+        parameters = adjust
+    else:
+        raise TypeError("adjust must be a bool or Chem.AdjustQueryParameters")
+
+    # Do not alter a caller-owned RDKit molecule. The adjusted copy is also
+    # what is serialized and sent to SQLite.
+    adjusted = Chem.AdjustQueryProperties(Chem.Mol(query_mol), parameters)
+    if adjusted is None:
+        raise ValueError("could not adjust the substructure query")
+    return adjusted
 
 
 class _ChemSelect(Select):
@@ -128,23 +165,37 @@ def enable_chem_search(
         str_index = table(str_idx_table, column("id"), column("fp"))
         sim_index = table(sim_idx_table, column("id"), column("fp"))
 
-        def has_substructure(cls_, submol_smiles: str) -> _ChemCondition:
-            """Rows whose molecule contains ``submol_smiles`` as a substructure.
+        def has_substructure(
+            cls_,
+            submol_smiles: Union[str, Chem.Mol],
+            *,
+            adjust: Union[bool, Chem.AdjustQueryParameters, None] = None,
+        ) -> _ChemCondition:
+            """Rows whose molecule contains the query as a substructure.
 
             The rdtree fingerprint index pre-filters candidates; the join back
             to the source table makes the result exact because pattern
             fingerprints alone can produce false positives.
 
+            ``submol_smiles`` may be a SMILES string or an RDKit molecule
+            (including one built from SMARTS). Pass ``adjust=True`` to apply
+            RDKit's default :class:`~rdkit.Chem.AdjustQueryParameters`, or
+            pass a configured parameters object to tune generic atoms/bonds,
+            degree constraints, and ring constraints. The default,
+            ``adjust=None``, preserves the query without adjustment.
+
             The returned condition supports ``where``, ``order_by`` and
             ``limit`` directly, or :meth:`select` for the whole query.
             """
-            if not isinstance(submol_smiles, str) or not submol_smiles:
-                raise TypeError("submol_smiles must be a non-empty string")
-            if Chem.MolFromSmiles(submol_smiles) is None:
-                raise ValueError(f"invalid SMILES: {submol_smiles!r}")
-
-            def query_mol():
-                return func.mol_from_smiles(submol_smiles)
+            query_mol = _prepare_substructure_query(submol_smiles, adjust)
+            query_expr = func.mol_from_binary_mol(
+                bindparam(
+                    "_chem_substructure_query",
+                    value=query_mol.ToBinary(),
+                    type_=LargeBinary,
+                    unique=True,
+                )
+            )
 
             def candidate_ids():
                 src = cls.__table__.alias("_chem_src")
@@ -155,10 +206,10 @@ def enable_chem_search(
                     .where(
                         str_index.c.fp.op("MATCH")(
                             func.rdtree_subset(
-                                func.mol_pattern_bfp(query_mol(), bits)
+                                func.mol_pattern_bfp(query_expr, bits)
                             )
                         ),
-                        func.mol_is_substruct(src.c[mol_col], query_mol()),
+                        func.mol_is_substruct(src.c[mol_col], query_expr),
                     )
                 )
 
