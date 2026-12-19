@@ -1,0 +1,26 @@
+[workspace]
+authors = ["ronghui <1477180107@qq.com>"]
+channels = ["conda-forge"]
+name = "chemicalite-orm"
+platforms = ["linux-64"]
+version = "0.1.0"
+
+[dependencies]
+python = ">=3.9,<3.13"
+rdkit = ">=2024.9.6,<2025"
+# chemicalite is only distributed on conda-forge; this is why the project
+# uses pixi instead of uv/poetry for its development environment.
+chemicalite = ">=2024.5.1"
+
+[feature.test.dependencies]
+pytest = ">=8,<9"
+
+[feature.test.tasks]
+test = "pytest -q"
+
+[environments]
+default = { features = [], solve-group = "default" }
+test = { features = ["test"], solve-group = "default" }
+
+[pypi-dependencies]
+chemicalite-orm = { path = ".", editable = true }

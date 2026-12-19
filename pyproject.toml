@@ -1,15 +1,25 @@
-[tool.poetry]
-name = "chemicalite_orm"
-version = "0.1.0"
-description = "ChemicaLite SQLModel ORM"
-authors = ["ronghui <1477180107@qq.com>"]
-readme = "README.md"
-
-[tool.poetry.dependencies]
-python = "^3.9"
-rdkit = "^2024.09.6"
-# chemicalite = "^2024.05.1"  # conda install -c conda-forge chemicalite
-
 [build-system]
-requires = ["poetry-core"]
-build-backend = "poetry.core.masonry.api"
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "chemicalite-orm"
+version = "0.1.0"
+description = "SQLAlchemy ORM helpers for the ChemicaLite SQLite extension (RDKit)"
+readme = "README.md"
+requires-python = ">=3.9"
+license = { text = "MIT" }
+authors = [
+    { name = "ronghui", email = "1477180107@qq.com" },
+]
+dependencies = [
+    "SQLAlchemy>=2.0,<3",
+]
+
+[project.optional-dependencies]
+test = [
+    "pytest>=8,<9",
+]
+
+[tool.hatch.build.targets.wheel]
+packages = ["chemicalite_orm"]
