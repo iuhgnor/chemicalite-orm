@@ -1,10 +1,20 @@
+"""SQLAlchemy expression wrappers for ChemicaLite SQL functions.
+
+Function names follow the names registered by the ``chemicalite`` SQLite
+extension (2024.05.1). ``mol_prop_list`` and ``mol_replace_substructs`` are
+virtual-table modules in the extension rather than scalar functions, so they
+are intentionally not exposed as scalar GenericFunctions.
+"""
+
 from sqlalchemy.dialects.sqlite import BLOB
 from sqlalchemy.sql import functions
 from sqlalchemy.types import TEXT, Float, Integer
 
 from .types import Bfp, Mol
 
+# (SQL function name, return type, optional docstring)
 _FUNCTIONS = [
+    # Molecule constructors / conversions
     ("mol_from_smiles", Mol, None),
     ("mol_from_smarts", Mol, None),
     ("mol_from_molblock", Mol, None),
@@ -13,6 +23,7 @@ _FUNCTIONS = [
     ("mol_to_smarts", TEXT, None),
     ("mol_to_molblock", TEXT, None),
     ("mol_to_binary_mol", BLOB, None),
+    # Comparisons and descriptors
     ("mol_is_substruct", Integer, None),
     ("mol_is_superstruct", Integer, None),
     ("mol_cmp", Integer, None),
@@ -20,20 +31,31 @@ _FUNCTIONS = [
     ("mol_hbd", Integer, None),
     ("mol_num_atms", Integer, None),
     ("mol_num_hvyatms", Integer, None),
-    ("mol_num_rotatable_bnds", Integer, None),
+    ("mol_num_rotatable_bonds", Integer, None),
     ("mol_num_hetatms", Integer, None),
     ("mol_num_rings", Integer, None),
     ("mol_num_aromatic_rings", Integer, None),
     ("mol_num_aliphatic_rings", Integer, None),
     ("mol_num_saturated_rings", Integer, None),
-    ("mol_mw", Float, None),
+    ("mol_amw", Float, None),
     ("mol_tpsa", Float, None),
     ("mol_fraction_csp3", Float, None),
     ("mol_chi0v", Float, None),
+    ("mol_chi1v", Float, None),
+    ("mol_chi2v", Float, None),
+    ("mol_chi3v", Float, None),
+    ("mol_chi4v", Float, None),
     ("mol_chi0n", Float, None),
+    ("mol_chi1n", Float, None),
+    ("mol_chi2n", Float, None),
+    ("mol_chi3n", Float, None),
+    ("mol_chi4n", Float, None),
     ("mol_kappa1", Float, None),
+    ("mol_kappa2", Float, None),
+    ("mol_kappa3", Float, None),
     ("mol_logp", Float, None),
     ("mol_formula", TEXT, None),
+    # Structure hashes
     ("mol_hash_anonymousgraph", TEXT, None),
     ("mol_hash_elementgraph", TEXT, None),
     ("mol_hash_canonicalsmiles", TEXT, None),
@@ -51,14 +73,14 @@ _FUNCTIONS = [
     ("mol_hash_smallworldindexbr", TEXT, None),
     ("mol_hash_smallworldindexbrl", TEXT, None),
     ("mol_hash_arthorsubstructureorder", TEXT, None),
-    ("mol_prop_list", list[TEXT], None),
+    # Properties (scalar accessors)
     ("mol_has_prop", Integer, None),
     ("mol_set_prop", Mol, None),
-    ("mol_get_TEXT_prop", TEXT, None),
-    ("mol_get_Integer_prop", Integer, None),
+    ("mol_get_text_prop", TEXT, None),
+    ("mol_get_int_prop", Integer, None),
     ("mol_get_float_prop", Float, None),
+    # Structure edits / standardisation
     ("mol_delete_substructs", Mol, None),
-    ("mol_replace_substructs", list[Mol], None),
     ("mol_replace_sidechains", Mol, None),
     ("mol_replace_core", Mol, None),
     ("mol_murcko_decompose", Mol, None),
@@ -74,41 +96,46 @@ _FUNCTIONS = [
     ("mol_isotope_parent", Mol, None),
     ("mol_charge_parent", Mol, None),
     ("mol_super_parent", Mol, None),
-    ("mol_layered_Bfp", Bfp, None),
-    ("mol_rdkit_Bfp", Bfp, None),
-    ("mol_atom_pairs_Bfp", Bfp, None),
-    ("mol_topological_torsion_Bfp", Bfp, None),
-    ("mol_pattern_Bfp", Bfp, None),
-    ("mol_morgan_Bfp", Bfp, None),
-    ("mol_feat_morgan_Bfp", Bfp, None),
-    ("Bfp_tanimoto", Float, None),
-    ("Bfp_dice", Float, None),
-    ("Bfp_length", Integer, None),
-    ("Bfp_weight", Integer, None),
+    # Fingerprints
+    ("mol_layered_bfp", Bfp, None),
+    ("mol_rdkit_bfp", Bfp, None),
+    ("mol_atom_pairs_bfp", Bfp, None),
+    ("mol_topological_torsion_bfp", Bfp, None),
+    ("mol_pattern_bfp", Bfp, None),
+    ("mol_morgan_bfp", Bfp, None),
+    ("mol_feat_morgan_bfp", Bfp, None),
+    ("mol_maccs_bfp", Bfp, None),
+    # Fingerprint descriptors and similarity
+    ("bfp_tanimoto", Float, None),
+    ("bfp_dice", Float, None),
+    ("bfp_length", Integer, None),
+    ("bfp_weight", Integer, None),
+    # Extension metadata
     ("chemicalite_version", TEXT, None),
     ("rdkit_version", TEXT, None),
     ("rdkit_build", TEXT, None),
     ("boost_version", TEXT, None),
+    # rdtree match objects
     ("rdtree_subset", BLOB, None),
     ("rdtree_tanimoto", BLOB, None),
 ]
 
 
-# Iterate through _FUNCTIONS and create GenericFunction classes dynamically
-for name, type_, doc in _FUNCTIONS:
+def _make_function(name, return_type, doc):
     attributes = {"name": name, "inherit_cache": True}
     docs = []
-
     if doc is not None:
         docs.append(doc)
-
-    if type_ is not None:
-        attributes["type"] = type_
-
-        type_str = f"{type_.__module__}.{type_.__name__}"
+    if return_type is not None:
+        attributes["type"] = return_type
+        type_str = f"{return_type.__module__}.{return_type.__name__}"
         docs.append(f"Return type: :class:`{type_str}`.")
-
-    if len(docs) != 0:
+    if docs:
         attributes["__doc__"] = "\n\n".join(docs)
+    return type(name, (functions.GenericFunction,), attributes)
 
-    globals()[name] = type(name, (functions.GenericFunction,), attributes)
+
+for _name, _return_type, _doc in _FUNCTIONS:
+    globals()[_name] = _make_function(_name, _return_type, _doc)
+
+del _name, _return_type, _doc

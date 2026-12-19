@@ -11,11 +11,16 @@ class Mol(UserDefinedType):
 
     def bind_processor(self, dialect):
         def process(value):
+            if value is None:
+                return None
+            if isinstance(value, str):
+                mol = Chem.MolFromSmiles(value)
+                if mol is None:
+                    raise ValueError(f"invalid SMILES: {value!r}")
+                return memoryview(mol.ToBinary())
             if isinstance(value, Chem.Mol):
                 return memoryview(value.ToBinary())
-            elif isinstance(value, str):
-                return memoryview(Chem.MolFromSmiles(value).ToBinary())
-            return None
+            raise TypeError(f"expected str, Chem.Mol or None, got {type(value).__name__}")
 
         return process
 
