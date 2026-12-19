@@ -74,14 +74,14 @@ def test_substructure_exact(session):
 def test_similarity_threshold(session):
     # Morgan(r=2,2048) Tanimoto: CCO/CCO=1.0, CCO/CCOC=0.2727, others <=0.0625.
     names = session.execute(
-        select(Compound.name).where(Compound.similarity_to("CCO", 0.2)).order_by(Compound.name)
+        select(Compound.name).where(Compound.similar_to("CCO", 0.2)).order_by(Compound.name)
     ).scalars().all()
     assert names == ["ethanol", "ether"]
     assert session.execute(
-        select(Compound.name).where(Compound.similarity_to("CCO", 0.5)).order_by(Compound.name)
+        select(Compound.name).where(Compound.similar_to("CCO", 0.5)).order_by(Compound.name)
     ).scalars().all() == ["ethanol"]
     assert session.execute(
-        select(Compound.name).where(Compound.similarity_to("CCO", 1.0))
+        select(Compound.name).where(Compound.similar_to("CCO", 1.0))
     ).scalars().all() == ["ethanol"]
 
 
@@ -89,14 +89,14 @@ def test_invalid_smiles_rejected(session):
     with pytest.raises(ValueError):
         Compound.has_substructure("not_a_smiles")
     with pytest.raises(ValueError):
-        Compound.similarity_to("not_a_smiles")
+        Compound.similar_to("not_a_smiles")
 
 
 def test_invalid_threshold(session):
     with pytest.raises(ValueError):
-        Compound.similarity_to("CCO", 2.0)
+        Compound.similar_to("CCO", 2.0)
     with pytest.raises(TypeError):
-        Compound.similarity_to("CCO", "0.5")
+        Compound.similar_to("CCO", "0.5")
 
 
 def test_update_and_delete_maintain_index(session):
@@ -171,3 +171,75 @@ def test_null_molecule_allowed_without_index_row():
         assert s.execute(text("select count(*) from str_idx_nullable_compound")).scalar() == 0
         assert s.execute(text("select count(*) from sim_idx_nullable_compound")).scalar() == 0
     engine.dispose()
+
+
+def test_search_helpers_build_queries_directly(session):
+    sub = (
+        Compound.has_substructure("c1ccccc1")
+        .where(Compound.name != "phenol")
+        .order_by(Compound.name)
+        .limit(1)
+    )
+    assert session.scalars(sub).all()[0].name == "benzene"
+
+    similar = Compound.similar_to("CCO", 0.2).where(Compound.name != "ethanol")
+    assert session.scalars(similar.order_by(Compound.name)).all()[0].name == "ether"
+
+
+def test_similarity_results_can_be_ranked_in_sql(session):
+    rows = session.scalars(
+        Compound.similar_to("CCO", 0.2).order_by_similarity().limit(2)
+    ).all()
+    assert [row.name for row in rows] == ["ethanol", "ether"]
+    assert rows[0].name == "ethanol"  # score 1.0
+    assert rows[1].name == "ether"  # score 0.2727
+
+    # Ranking also survives adding a WHERE clause to a similarity query.
+    rows = session.scalars(
+        Compound.similar_to("CCO", 0.2)
+        .where(Compound.name != "ethanol")
+        .order_by_similarity()
+    ).all()
+    assert [row.name for row in rows] == ["ether"]
+
+    with pytest.raises(AttributeError, match="similar_to"):
+        Compound.has_substructure("CCO").order_by_similarity()
+
+
+def test_combined_search_conditions_keep_distinct_parameters(session):
+    rows = session.scalars(
+        Compound.similar_to("CCO", 0.2)
+        .where(Compound.similar_to("CCOC", 0.2))
+        .order_by(Compound.name)
+    ).all()
+    assert [row.name for row in rows] == ["ethanol", "ether"]
+
+
+@enable_chem_search(fp_bits=16, fp_radius=1)
+class ShortFingerprint(Base):
+    __tablename__ = "short_fingerprint"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    molecule: Mapped[Mol] = mapped_column(Mol)
+
+
+def test_non_default_fingerprint_configuration():
+    engine = make_engine()
+    Base.metadata.create_all(engine)
+    with Session(engine) as session:
+        session.add_all(
+            [
+                ShortFingerprint(id=1, molecule="CCO"),
+                ShortFingerprint(id=2, molecule="CCOC"),
+            ]
+        )
+        session.commit()
+        rows = session.scalars(
+            ShortFingerprint.similar_to("CCO", 0.2).order_by_similarity()
+        ).all()
+        assert [row.id for row in rows] == [1, 2]
+    engine.dispose()
+
+
+def test_fingerprint_bits_must_be_byte_aligned():
+    with pytest.raises(ValueError, match="multiple of 8"):
+        enable_chem_search(fp_bits=10)

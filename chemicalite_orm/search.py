@@ -4,14 +4,77 @@ from __future__ import annotations
 
 from typing import Any
 
-from sqlalchemy import event, text
-from sqlalchemy.ext.hybrid import hybrid_method
+from sqlalchemy import LargeBinary, Select, bindparam, column, event, func, select, table, text
 from sqlalchemy.orm import DeclarativeBase
 from rdkit import Chem
+from rdkit.Chem import rdFingerprintGenerator
 
 
 def _quote(identifier: str) -> str:
     return '"' + identifier.replace('"', '""') + '"'
+
+
+def _query_bfp(fingerprint, bits: int) -> bytes:
+    """Serialize an RDKit fingerprint in ChemicaLite's fixed BFP format."""
+    payload = bytearray((bits + 7) // 8)
+    for bit in fingerprint.GetOnBits():
+        payload[bit // 8] |= 1 << (bit % 8)
+    return b"BFP\0" + bytes(payload)
+
+
+class _ChemSelect(Select):
+    """A model SELECT that remembers how to order similarity matches."""
+
+    inherit_cache = True
+
+    def order_by_similarity(self):
+        score = getattr(self, "_chem_score", None)
+        if score is None:
+            raise AttributeError(
+                "order_by_similarity() is only available for similar_to()"
+            )
+        return self.order_by(score().desc(), self._chem_id.asc())
+
+
+class _ChemCondition:
+    """A chemical predicate that can also start an ORM query.
+
+    SQLAlchemy uses ``__clause_element__`` when the object is placed in a
+    ``WHERE`` clause. Query methods build a ``SELECT`` for the decorated model;
+    use :meth:`select` to reach any SQLAlchemy option not exposed here.
+    """
+
+    __slots__ = ("_condition", "_select")
+
+    def __init__(self, condition, select_builder):
+        self._condition = condition
+        self._select = select_builder
+
+    def __clause_element__(self):
+        return self._condition
+
+    def select(self):
+        """Return the model query for this condition, without a row limit."""
+        return self._select()
+
+    def where(self, *criteria):
+        return self._select().where(*criteria)
+
+    def order_by(self, *criteria):
+        return self._select().order_by(*criteria)
+
+    def limit(self, limit):
+        return self._select().limit(limit)
+
+    def offset(self, offset):
+        return self._select().offset(offset)
+
+    def options(self, *options):
+        return self._select().options(*options)
+
+    def order_by_similarity(self):
+        """Order similarity matches by descending exact score, then id."""
+        return self._select().order_by_similarity()
 
 
 def enable_chem_search(
@@ -22,8 +85,9 @@ def enable_chem_search(
 ):
     """Decorate a SQLAlchemy declarative model with chemical search helpers.
 
-    The decorated class gets two hybrid methods, ``has_substructure`` and
-    ``similarity_to``, usable inside both ORM and SQL expressions. Two
+    The decorated class gets two search methods, ``has_substructure`` and
+    ``similar_to``. Their results remain valid SQL expressions for
+    ``WHERE`` clauses and can also start a model ``SELECT`` directly. Two
     ``rdtree`` virtual tables are created alongside the model's table and kept
     in sync by triggers on insert/update/delete. All column and table names
     are quoted, so reserved or unusual identifiers are safe to use.
@@ -34,6 +98,8 @@ def enable_chem_search(
         raise ValueError("id_col must be a non-empty string")
     if int(fp_bits) <= 0:
         raise ValueError("fp_bits must be positive")
+    if int(fp_bits) % 8:
+        raise ValueError("fp_bits must be a multiple of 8")
     if int(fp_radius) < 0:
         raise ValueError("fp_radius must be non-negative")
 
@@ -43,80 +109,124 @@ def enable_chem_search(
         sim_idx_table = f"sim_idx_{table_name}"
         bits = int(fp_bits)
         radius = int(fp_radius)
-        table_q = _quote(table_name)
-        str_q = _quote(str_idx_table)
-        sim_q = _quote(sim_idx_table)
-        mol_q = _quote(mol_col)
-        id_q = _quote(id_col)
+        id_column = cls.__table__.c[id_col]
+        mol_column = cls.__table__.c[mol_col]
+        # Describe the rdtree tables to SQLAlchemy so a search can be a
+        # composable ORM query instead of an opaque SQL string.
+        str_index = table(str_idx_table, column("id"), column("fp"))
+        sim_index = table(sim_idx_table, column("id"), column("fp"))
 
-        @hybrid_method
-        def has_substructure(cls_, submol_smiles: str):
+        def has_substructure(cls_, submol_smiles: str) -> _ChemCondition:
             """Rows whose molecule contains ``submol_smiles`` as a substructure.
 
             The rdtree fingerprint index pre-filters candidates; the join back
             to the source table makes the result exact because pattern
             fingerprints alone can produce false positives.
+
+            The returned condition supports ``where``, ``order_by`` and
+            ``limit`` directly, or :meth:`select` for the whole query.
             """
             if not isinstance(submol_smiles, str) or not submol_smiles:
                 raise TypeError("submol_smiles must be a non-empty string")
             if Chem.MolFromSmiles(submol_smiles) is None:
                 raise ValueError(f"invalid SMILES: {submol_smiles!r}")
-            sql = f"""
-                {table_q}.{id_q} IN (
-                    SELECT src.{id_q}
-                    FROM {str_q} AS idx
-                    JOIN {table_q} AS src ON src.{id_q} = idx.id
-                    WHERE idx.fp MATCH rdtree_subset(
-                        mol_pattern_bfp(mol_from_smiles(:querymol), {bits})
-                    )
-                    AND mol_is_substruct(src.{mol_q}, mol_from_smiles(:querymol))
-                )
-            """
-            return text(sql).bindparams(querymol=submol_smiles)
 
-        @hybrid_method
-        def similarity_to(
+            def query_mol():
+                return func.mol_from_smiles(submol_smiles)
+
+            def candidate_ids():
+                src = cls.__table__.alias("_chem_src")
+                return (
+                    select(str_index.c.id)
+                    .select_from(str_index)
+                    .join(src, src.c[id_col] == str_index.c.id)
+                    .where(
+                        str_index.c.fp.op("MATCH")(
+                            func.rdtree_subset(
+                                func.mol_pattern_bfp(query_mol(), bits)
+                            )
+                        ),
+                        func.mol_is_substruct(src.c[mol_col], query_mol()),
+                    )
+                )
+
+            # IN keeps the existing form composable with any outer SELECT.
+            # The source table is aliased because the outer query also uses
+            # the model's table; an unaliased join would be correlated away.
+            # Reusing the condition for convenience queries keeps the
+            # substructure SQL identical to the established WHERE form.
+            condition = id_column.in_(candidate_ids())
+            return _ChemCondition(
+                condition, lambda: _ChemSelect(cls).where(condition)
+            )
+
+        def similar_to(
             cls_,
             query_smiles: str,
             threshold: float = 0.7,
-        ):
+        ) -> _ChemCondition:
             """Rows with Morgan Tanimoto similarity >= ``threshold``.
 
             ``rdtree_tanimoto`` performs an indexed threshold search on the
             Morgan fingerprints; ``bfp_tanimoto`` is evaluated afterwards on
             the candidate set so the returned rows are exact. To rank the
-            returned rows, compute ``bfp_tanimoto`` with
-            ``mol_morgan_bfp(query)`` in an explicit ORDER BY, or sort them in
-            Python. The database applies the threshold; ordering is not
-            index-backed.
+            returned rows, use ``order_by_similarity()`` on the result. Many
+            query methods (``where``, ``order_by``, ``limit``, ...) are
+            available directly.
             """
             if not isinstance(query_smiles, str) or not query_smiles:
                 raise TypeError("query_smiles must be a non-empty string")
-            if Chem.MolFromSmiles(query_smiles) is None:
+            query_mol_obj = Chem.MolFromSmiles(query_smiles)
+            if query_mol_obj is None:
                 raise ValueError(f"invalid SMILES: {query_smiles!r}")
             if isinstance(threshold, bool) or not isinstance(threshold, (int, float)):
                 raise TypeError("threshold must be a number")
             if not 0.0 <= float(threshold) <= 1.0:
                 raise ValueError("threshold must be between 0 and 1")
-            sql = f"""
-                {table_q}.{id_q} IN (
-                    SELECT src.{id_q}
-                    FROM {sim_q} AS idx
-                    JOIN {table_q} AS src ON src.{id_q} = idx.id
-                    WHERE idx.fp MATCH rdtree_tanimoto(
-                        mol_morgan_bfp(mol_from_smiles(:querymol), {radius}, {bits}),
-                        :threshold
-                    )
-                    AND bfp_tanimoto(
-                        idx.fp,
-                        mol_morgan_bfp(mol_from_smiles(:querymol), {radius}, {bits})
-                    ) >= :threshold
-                )
-            """
-            return text(sql).bindparams(querymol=query_smiles, threshold=float(threshold))
+            value = float(threshold)
+            query_bfp = _query_bfp(
+                rdFingerprintGenerator.GetMorganGenerator(
+                    radius=radius, fpSize=bits
+                ).GetFingerprint(query_mol_obj),
+                bits,
+            )
 
-        cls.has_substructure = has_substructure  # type: ignore[attr-defined]
-        cls.similarity_to = similarity_to  # type: ignore[attr-defined]
+            def query_fp():
+                return bindparam(
+                    "_chem_query_fp", value=query_bfp, type_=LargeBinary, unique=True
+                )
+
+            def matches():
+                return (
+                    sim_index.c.fp.op("MATCH")(
+                        func.rdtree_tanimoto(query_fp(), value)
+                    ),
+                    func.bfp_tanimoto(sim_index.c.fp, query_fp()) >= value,
+                )
+
+            def candidate_ids():
+                return select(sim_index.c.id).where(*matches())
+
+            def score():
+                return func.bfp_tanimoto(sim_index.c.fp, query_fp())
+
+            def build_select():
+                stmt = (
+                    _ChemSelect(cls)
+                    .join(
+                        sim_index,
+                        id_column == sim_index.c.id,
+                    )
+                    .where(*matches())
+                )
+                stmt._chem_score = score
+                stmt._chem_id = id_column
+                return stmt
+
+            return _ChemCondition(id_column.in_(candidate_ids()), build_select)
+
+        cls.has_substructure = classmethod(has_substructure)  # type: ignore[attr-defined]
+        cls.similar_to = classmethod(similar_to)  # type: ignore[attr-defined]
 
         @event.listens_for(cls.__table__, "after_create")
         def _create_index_tables(target, connection, **kw):
