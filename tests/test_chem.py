@@ -1,10 +1,15 @@
 import pytest
 from rdkit import Chem
-from sqlalchemy import create_engine, event, select, text
+from rdkit.Chem import rdFingerprintGenerator
+from sqlalchemy import create_engine, event, inspect, select, text
 from sqlalchemy.exc import StatementError
 from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column
 
-from chemicalite_orm.search import enable_chem_search
+from chemicalite_orm.search import (
+    _query_bfp,
+    enable_chem_search,
+    rebuild_index_tables,
+)
 from chemicalite_orm.types import Mol
 
 
@@ -243,3 +248,133 @@ def test_non_default_fingerprint_configuration():
 def test_fingerprint_bits_must_be_byte_aligned():
     with pytest.raises(ValueError, match="multiple of 8"):
         enable_chem_search(fp_bits=10)
+
+
+@pytest.mark.parametrize(
+    ("smiles", "bits", "radius"),
+    [
+        ("CCO", 2048, 2),
+        ("c1ccccc1", 16, 1),
+        ("CC(=O)Oc1ccccc1C(=O)O", 256, 2),
+        ("C[C@H](O)F", 2048, 2),
+    ],
+)
+def test_query_fingerprint_matches_chemicalite(session, smiles, bits, radius):
+    fp = rdFingerprintGenerator.GetMorganGenerator(
+        radius=radius, fpSize=bits
+    ).GetFingerprint(Chem.MolFromSmiles(smiles))
+    expected = session.execute(
+        text("SELECT mol_morgan_bfp(mol_from_smiles(:s), :r, :b)"),
+        {"s": smiles, "r": radius, "b": bits},
+    ).scalar_one()
+    assert _query_bfp(fp, bits) == bytes(expected)
+
+
+def test_zero_threshold_includes_zero_similarity_rows(session):
+    rows = session.scalars(
+        Compound.similar_to("CCO", 0.0).order_by(Compound.id)
+    ).all()
+    assert [row.id for row in rows] == [1, 2, 3, 4]
+
+
+@enable_chem_search(fp_bits=16, fp_radius=1)
+class RebuiltFingerprint(Base):
+    __tablename__ = "rebuilt_fingerprint"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    molecule: Mapped[Mol] = mapped_column(Mol)
+
+
+def test_rebuild_with_new_fingerprint_config_updates_triggers():
+    engine = make_engine()
+    Base.metadata.create_all(engine)
+    with Session(engine) as session:
+        session.add(RebuiltFingerprint(id=1, molecule="CCO"))
+        session.commit()
+        with engine.begin() as conn:
+            rebuild_index_tables(
+                conn,
+                table_name="rebuilt_fingerprint",
+                mol_col="molecule",
+                id_col="id",
+                bits=32,
+                radius=2,
+            )
+        # 4-byte BFP header plus 32 bits of payload.
+        for index_table in ("str_idx_rebuilt_fingerprint", "sim_idx_rebuilt_fingerprint"):
+            assert session.execute(
+                text(f"SELECT length(fp) FROM {index_table} WHERE id = 1")
+            ).scalar() == 8
+
+        session.add(RebuiltFingerprint(id=2, molecule="CCN"))
+        session.commit()
+        for index_table in ("str_idx_rebuilt_fingerprint", "sim_idx_rebuilt_fingerprint"):
+            assert session.execute(
+                text(f"SELECT length(fp) FROM {index_table} ORDER BY id")
+            ).scalars().all() == [8, 8]
+        sim_fp = session.execute(
+            text("SELECT fp FROM sim_idx_rebuilt_fingerprint WHERE id = 2")
+        ).scalar_one()
+        expected_fp = session.execute(
+            text("SELECT mol_morgan_bfp(mol_from_smiles(:s), 2, 32)"),
+            {"s": "CCN"},
+        ).scalar_one()
+        assert sim_fp == expected_fp
+        assert session.execute(
+            text(
+                "SELECT id FROM rebuilt_fingerprint WHERE id IN ("
+                "SELECT id FROM str_idx_rebuilt_fingerprint "
+                "WHERE fp MATCH rdtree_subset(mol_pattern_bfp("
+                "mol_from_smiles(:s), 32)))"
+            ),
+            {"s": "CCN"},
+        ).scalars().all() == [2]
+    engine.dispose()
+
+
+def test_drop_all_removes_index_tables_and_recreate_starts_empty():
+    engine = make_engine()
+    Base.metadata.create_all(engine)
+    with Session(engine) as session:
+        session.add(Compound(id=1, name="ethanol", molecule="CCO"))
+        session.commit()
+    Base.metadata.drop_all(engine)
+    tables = set(inspect(engine).get_table_names())
+    assert "str_idx_compound" not in tables
+    assert "sim_idx_compound" not in tables
+
+    Base.metadata.create_all(engine)
+    with Session(engine) as session:
+        session.add(Compound(id=1, name="benzene", molecule="c1ccccc1"))
+        session.commit()
+        assert [row.name for row in session.scalars(
+            Compound.has_substructure("c1ccccc1").select()
+        ).all()] == ["benzene"]
+    engine.dispose()
+
+
+def test_rollback_restores_index_state(session):
+    row = session.get(Compound, 1)
+    row.molecule = "c1ccccc1"
+    session.flush()
+    assert len(session.scalars(
+        Compound.has_substructure("c1ccccc1").select()
+    ).all()) == 3
+    session.rollback()
+    assert [row.name for row in session.scalars(
+        Compound.has_substructure("CCO").select()
+    ).all()] == ["ethanol", "ether"]
+
+
+def test_invalid_index_columns_rejected_at_definition():
+    with pytest.raises(ValueError, match="molecule column"):
+        @enable_chem_search(mol_col="missing")
+        class MissingMoleculeColumn(Base):
+            __tablename__ = "invalid_search_molecule"
+            id: Mapped[int] = mapped_column(primary_key=True)
+    with pytest.raises(ValueError, match="single-column primary key"):
+        @enable_chem_search(id_col="label")
+        class NonPrimaryId(Base):
+            __tablename__ = "invalid_search_id"
+            id: Mapped[int] = mapped_column(primary_key=True)
+            molecule: Mapped[Mol] = mapped_column(Mol)
+            label: Mapped[int]

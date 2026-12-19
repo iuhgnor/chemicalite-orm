@@ -3,7 +3,7 @@ authors = ["ronghui <1477180107@qq.com>"]
 channels = ["conda-forge"]
 name = "chemicalite-orm"
 platforms = ["linux-64"]
-version = "0.1.0"
+version = "0.2.0"
 
 [dependencies]
 python = ">=3.9,<3.13"

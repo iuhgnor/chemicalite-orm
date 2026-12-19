@@ -109,8 +109,20 @@ def enable_chem_search(
         sim_idx_table = f"sim_idx_{table_name}"
         bits = int(fp_bits)
         radius = int(fp_radius)
+        if mol_col not in cls.__table__.c:
+            raise ValueError(f"{cls.__name__} has no molecule column {mol_col!r}")
+        if id_col not in cls.__table__.c:
+            raise ValueError(f"{cls.__name__} has no id column {id_col!r}")
         id_column = cls.__table__.c[id_col]
         mol_column = cls.__table__.c[mol_col]
+        try:
+            integer_id = id_column.type.python_type is int
+        except NotImplementedError:
+            integer_id = False
+        if not integer_id:
+            raise ValueError("id_col must use an integer type")
+        if not id_column.primary_key or len(cls.__table__.primary_key.columns) != 1:
+            raise ValueError("id_col must be the model's single-column primary key")
         # Describe the rdtree tables to SQLAlchemy so a search can be a
         # composable ORM query instead of an opaque SQL string.
         str_index = table(str_idx_table, column("id"), column("fp"))
@@ -197,11 +209,16 @@ def enable_chem_search(
                 )
 
             def matches():
+                exact = func.bfp_tanimoto(sim_index.c.fp, query_fp()) >= value
+                if value == 0.0:
+                    # rdtree_tanimoto omits candidates with zero shared bits.
+                    # At threshold zero those still satisfy Tanimoto >= 0.
+                    return (exact,)
                 return (
                     sim_index.c.fp.op("MATCH")(
                         func.rdtree_tanimoto(query_fp(), value)
                     ),
-                    func.bfp_tanimoto(sim_index.c.fp, query_fp()) >= value,
+                    exact,
                 )
 
             def candidate_ids():
@@ -239,6 +256,16 @@ def enable_chem_search(
                 radius=radius,
             )
 
+        @event.listens_for(cls.__table__, "after_drop")
+        def _drop_index_tables(target, connection, **kw):
+            # The virtual tables are not part of the model's metadata, so
+            # drop them explicitly; otherwise a later create_all would reuse
+            # stale fingerprints for an empty table.
+            for index_table in (str_idx_table, sim_idx_table):
+                connection.execute(
+                    text(f"DROP TABLE IF EXISTS {_quote(index_table)}")
+                )
+
         def rebuild_index(connection) -> None:
             """Rebuild the two rdtree index tables from the model's data.
 
@@ -266,6 +293,13 @@ def _index_names(table_name: str) -> tuple[str, str]:
     return f"str_idx_{table_name}", f"sim_idx_{table_name}"
 
 
+def _drop_triggers(connection: Any, table_name: str) -> None:
+    for prefix in ("trg_insert_", "trg_delete_", "trg_update_"):
+        connection.execute(
+            text(f"DROP TRIGGER IF EXISTS {_quote(prefix + table_name)}")
+        )
+
+
 def create_index_tables(
     connection: Any,
     *,
@@ -283,6 +317,9 @@ def create_index_tables(
     mol_q = _quote(mol_col)
     id_q = _quote(id_col)
 
+    # Rebuilds can change fp_bits/fp_radius. Remove the old triggers so the
+    # new definitions cannot be skipped by CREATE TRIGGER IF NOT EXISTS.
+    _drop_triggers(connection, table_name)
     connection.execute(
         text(
             f"CREATE VIRTUAL TABLE IF NOT EXISTS {str_q} "

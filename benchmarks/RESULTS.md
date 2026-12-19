@@ -1,14 +1,14 @@
-# 查询基准结果
+# Query benchmark results
 
-环境：WSL2 x86_64、AMD Ryzen 7 4800U、Python 3.12.16、SQLAlchemy 2.1.10、RDKit 2024.09.6、ChemicaLite 2024.05.1。
+Environment: WSL2 x86_64, AMD Ryzen 7 4800U, Python 3.12.16, SQLAlchemy 2.1.10, RDKit 2024.09.6 and ChemicaLite 2024.05.1.
 
-数据：公开 ChEMBL 分子的 gzip CSV（`chembl_5thresh.csv.gz`，SHA-256 `84724fc5967c7e4a750d458bf9937b8bd0a9171f5b0b6b1551b7d70487b4295b`），按文件顺序取前 5000 个 RDKit 可解析的分子。内存 SQLite；载入和建索引耗时 5035 ms，不计入查询时间。
+Data: a public ChEMBL gzip CSV (`chembl_5thresh.csv.gz`, SHA-256 `84724fc5967c7e4a750d458bf9937b8bd0a9171f5b0b6b1551b7d70487b4295b`), taking the first 5000 RDKit-parseable molecules in file order. SQLite runs in memory; loading and index construction took 5035 ms and is excluded from query timings.
 
-方法：`benchmarks/benchmark_queries.py --limit 5000 --repeat 5`。每次查询包含 SQL 执行和 ORM 对象加载；基线与新接口在同一数据库上先预热，再交替先后顺序各跑 5 次，取中位数。脚本断言基线与新接口返回的 id 集合一致，Top 10 断言 id 顺序一致。基线是改造前的原始 SQL；Top 10 基线需要在 `ORDER BY` 中从源分子的 `molecule` 重新计算候选指纹，新接口使用索引表已存的 `fp` 以及只计算一次的查询指纹。
+Method: `benchmarks/benchmark_queries.py --limit 5000 --repeat 5`. Each query includes SQL execution and ORM object loading. The baseline and the new API are warmed up on the same database, then run five times each in alternating order; the table reports the median. The script asserts that both return the same ID set and the same ID order for the top 10. The baseline is the original SQL from before the change. To rank the top 10, it recomputed candidate fingerprints from the source molecule's `molecule` column in `ORDER BY`; the new API uses the `fp` already stored in the index table and a query fingerprint computed only once.
 
-## 子结构查询（全部匹配，按 id 排序）
+## Substructure search (all matches, ordered by id)
 
-| SMILES | 匹配数 | 基线 ms | 新接口 ms | 加速 |
+| SMILES | Matches | Baseline ms | New API ms | Speedup |
 |---|---:|---:|---:|---:|
 | `c1ccccc1` | 4519 | 424.34 | 419.56 | 1.01× |
 | `C(=O)O` | 732 | 82.32 | 80.16 | 1.03× |
@@ -17,11 +17,11 @@
 | `C1CCNCC1` | 929 | 115.76 | 115.72 | 1.00× |
 | `c1ccncc1` | 913 | 90.03 | 89.43 | 1.01× |
 
-子结构查询保持原执行路径，只是可以直接链式构造查询；性能在测量波动范围内持平。
+Substructure search keeps its original execution path; the change only makes the query directly chainable. Performance is flat within measurement variation.
 
-## 相似度查询（全部匹配，按 id 排序）
+## Similarity search (all matches, ordered by id)
 
-| 查询 | 阈值 | 匹配数 | 基线 ms | 新接口 ms | 加速 |
+| Query | Threshold | Matches | Baseline ms | New API ms | Speedup |
 |---|---:|---:|---:|---:|---:|
 | ethanol | 0.2 | 3 | 1.14 | 0.91 | 1.26× |
 | benzene | 0.3 | 0 | 0.24 | 0.12 | 1.96× |
@@ -34,11 +34,11 @@
 | dataset[3750] | 0.2 | 117 | 8.16 | 7.68 | 1.06× |
 | dataset[4999] | 0.2 | 276 | 16.84 | 16.29 | 1.03× |
 
-无序相似度查询整体小幅改善；没有匹配的查询只耗时零点几毫秒，倍数主要用于观察开销变化，不能当作大查询加速。
+Unranked similarity search improves slightly overall. Queries with no matches take only fractions of a millisecond, so their ratios mostly measure overhead and should not be read as speedups for large queries.
 
-## 相似度 Top 10（精确分数降序，同分按 id）
+## Similarity top 10 (descending exact score, ties by id)
 
-| 查询 | 匹配数 | 基线 ms | 新接口 ms | 加速 |
+| Query | Matches | Baseline ms | New API ms | Speedup |
 |---|---:|---:|---:|---:|
 | ethanol | 3 | 1.31 | 0.88 | 1.48× |
 | benzene | 0 | 0.31 | 0.14 | 2.19× |
@@ -51,6 +51,22 @@
 | dataset[3750] | 117 | 12.97 | 3.70 | 3.50× |
 | dataset[4999] | 276 | 26.74 | 4.25 | 6.29× |
 
-Top 10 的中位加速为 **3.25×**；匹配数 90 以上的查询为 3.0–12.9×。收益来自两点：查询指纹只在 Python 侧计算一次并以参数绑定；排序使用索引表中的指纹，不再逐候选从源分子重新生成指纹。分数仍是精确的 `bfp_tanimoto`，不是近似排序。
+The median top-10 speedup is **3.25×**; queries with at least 90 matches range from 3.0× to 12.9×. This comes from two changes: the query fingerprint is computed once in Python and passed as a parameter, and ranking uses the fingerprint stored in the index table instead of regenerating it from each source molecule. Scores are still exact `bfp_tanimoto` values, not approximate rankings.
 
-这是单机、单次数据集样本上的结果，用于验证优化方向和量级，不代表所有数据集或硬件的固定加速比。
+These results come from a single dataset sample on one machine. They establish the direction and rough size of the improvement, not a fixed speedup across all datasets or hardware.
+
+## Scaling check
+
+To check that the gain is not specific to 5,000 rows, the same script, machine and input file were used with larger RDKit-parseable prefixes. Every run still validated that both APIs returned the same IDs and the same top-10 ordering.
+
+| Rows | Repeat | Substructure median speedup | Similarity (all) median speedup | Top-10 median speedup |
+|---:|---:|---:|---:|---:|
+| 5,000 | 5 | 1.01× | 1.06× | 3.25× |
+| 10,000 | 3 | 0.99× | 1.04× | 3.34× |
+| 20,000 | 7 | 1.00× | 0.99× | 3.96× |
+
+Substructure and unranked similarity remain flat within measurement variation. At 20,000 rows, the seven-repeat run's per-query top-10 speedups ranged from 1.11× (4 matches) to 14.92× (2,440 matches), and the substructure speedups ranged from 0.89× to 1.06×. The top-10 improvement therefore grows with the number of candidates that need ranking. The 10,000-row run used only three repeats and was noticeably noisier; the main tables above remain the five-repeat 5,000-row record.
+
+## Threshold-zero cost
+
+`similar_to()` at threshold `0.0` must include zero-similarity molecules, which `rdtree_tanimoto` omits. That path therefore scans all similarity fingerprints instead of using the index prefilter. On the same 5,000-row in-memory database, a warm `CCO` query ordered by id returned 3 rows at threshold `0.2` in a median 0.76 ms, versus all 5,000 rows at threshold `0.0` in 275.64 ms (7 runs each). This is the expected cost of exact zero-threshold semantics, not a speedup comparison; prefer a positive threshold when index acceleration matters.

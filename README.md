@@ -1,27 +1,27 @@
 # ChemicaLite ORM
 
-基于 [razi](https://github.com/rvianello/razi) 和 [sqlmodel-rdkit-example](https://github.com/savvan0h/sqlmodel-rdkit-example) 开发的 SQLAlchemy ORM 扩展，使用 SQLite 的 RDKit cartridge（ChemicaLite）。
+## Installation and development environment
 
-## 安装与开发环境
+The project uses [pixi](https://pixi.sh/) to manage its environment. Its dependencies include `chemicalite`, a native library distributed only through conda-forge.
 
-项目使用 [pixi](https://pixi.sh/) 管理环境；依赖包含仅通过 conda-forge 发布原生库的 `chemicalite`。
+The Python package declares RDKit and SQLAlchemy as dependencies, but `pip install chemicalite-orm` cannot install the ChemicaLite SQLite extension itself. Install ChemicaLite from conda-forge (or use the pixi environment below) before opening a database connection.
 
 ```bash
 pixi install -e test
 pixi run -e test pytest
 ```
 
-普通使用：
+For an interactive session:
 
 ```bash
 pixi run -e default python
 ```
 
-`pixi.toml` 声明了 RDKit、ChemicaLite 和 Python 约束。当前测试环境已验证 Python 3.12、SQLAlchemy 2.1、RDKit 2024.09 和 Chemicalite 2024.05。
+`pixi.toml` declares the RDKit, ChemicaLite and Python constraints. The current test environment has been verified with Python 3.12, SQLAlchemy 2.1, RDKit 2024.09 and ChemicaLite 2024.05.
 
-## 使用
+## Usage
 
-### 1. 定义模型并加载扩展
+### 1. Define a model and load the extension
 
 ```python
 from rdkit import Chem
@@ -58,11 +58,11 @@ Base.metadata.create_all(engine)
 SessionLocal = sessionmaker(bind=engine)
 ```
 
-`create_all` 会创建两个 `rdtree` 指纹索引表（`str_idx_compound` 和 `sim_idx_compound`）以及维护它们的触发器。
+`create_all` creates two `rdtree` fingerprint index tables (`str_idx_compound` and `sim_idx_compound`) and the triggers that maintain them.
 
-### 2. 插入、更新和删除
+### 2. Insert, update and delete
 
-ORM 会自动维护索引：
+The ORM maintains the indexes automatically:
 
 ```python
 with SessionLocal() as session:
@@ -78,7 +78,7 @@ with SessionLocal() as session:
     session.commit()
 ```
 
-如果绕过 ORM 批量导入（例如直接执行 SQL），请在导入后重建索引：
+If you bypass the ORM for a bulk import (for example, by executing SQL directly), rebuild the indexes after the import:
 
 ```python
 with SessionLocal() as session:
@@ -86,7 +86,7 @@ with SessionLocal() as session:
     session.commit()
 ```
 
-### 3. 子结构查询
+### 3. Substructure search
 
 ```python
 with SessionLocal() as session:
@@ -100,17 +100,17 @@ mols = [c.molecule for c in compounds[:10]]
 Chem.Draw.MolsToGridImage(mols, molsPerRow=5)
 ```
 
-查询使用 `rdtree_subset` 指纹索引做候选预筛选，再用 `mol_is_substruct` 精确确认，避免 pattern 指纹假阳性。
+The query uses the `rdtree_subset` fingerprint index to prefilter candidates, then confirms each candidate exactly with `mol_is_substruct`. This avoids the false positives that pattern fingerprints alone can produce.
 
-`has_substructure` 和 `similar_to` 返回的条件既可以直接作为 `WHERE` 条件，也可以直接开始一个模型查询。原来的写法仍然有效：
+The conditions returned by `has_substructure` and `similar_to` work both as `WHERE` expressions and as the starting point for a model query. The original form still works:
 
 ```python
 stmt = select(Compound).where(Compound.has_substructure("c1ccccc1"))
 ```
 
-条件对象支持 `.where()`、`.order_by()`、`.limit()`、`.offset()` 和 `.options()` 链式调用，并通过 `.select()` 返回完整的 SQLAlchemy `Select`。
+Condition objects support chaining `.where()`, `.order_by()`, `.limit()`, `.offset()` and `.options()`. Use `.select()` to get the full SQLAlchemy `Select`.
 
-### 4. 相似性查询
+### 4. Similarity search
 
 ```python
 with SessionLocal() as session:
@@ -122,36 +122,38 @@ with SessionLocal() as session:
     ).all()
 ```
 
-默认使用 Morgan 指纹（radius 2、2048 bits）和 Tanimoto 相似度：`rdtree_tanimoto` 做索引阈值检索，`bfp_tanimoto` 二次校验保证返回精确结果。`order_by_similarity()` 在 SQL 中按精确相似度降序排序，同分时按 `id` 升序，因此 `limit()` 得到的是真正的前 N 条；它只能用于 `similar_to()` 产生的查询。不排序时仍可像普通查询一样使用 `.order_by()`。
+By default this uses Morgan fingerprints (radius 2, 2048 bits) and Tanimoto similarity. `rdtree_tanimoto` performs the indexed threshold search and `bfp_tanimoto` verifies candidates so that results are exact. `order_by_similarity()` orders matches in SQL by descending exact score, with ties broken by ascending `id`; a subsequent `limit()` therefore returns the true top N. It is available only on queries produced by `similar_to()`. Without it, `.order_by()` can still be used like any other query.
 
-相似度查询的查询指纹只计算一次，再以参数绑定给 SQLite，避免在每个候选分子上重复执行 `mol_from_smiles` 和 `mol_morgan_bfp`。排序直接使用索引表中已经保存的指纹。
+The similarity query fingerprint is computed once in Python and passed to SQLite as a bound parameter, avoiding a call to `mol_from_smiles` and `mol_morgan_bfp` for every candidate. Ranking reads the fingerprint already stored in the index table.
 
-![输出](./examples/images/5.png)
+![Search results](./examples/images/5.png)
 
-## 注意事项
+## Notes
 
-- `molecule` 接受 SMILES 字符串或 `rdkit.Chem.Mol`；无效 SMILES 会抛出 `ValueError`。
-- 子结构和相似性查询会校验输入；`threshold` 必须在 `0.0` 到 `1.0` 之间。
-- 索引表和触发器由 `enable_chem_search` 自动创建，请不要手工修改 `str_idx_*` 和 `sim_idx_*`。
-- 修改 `fp_bits` 或 `fp_radius` 后需要重建索引；已有索引可由 `rebuild_index` 重建。
-- `rebuild_index` 需要传入 SQLAlchemy `Connection`，并跳过空 `molecule`（`NULL`）记录。
-- `fp_bits` 必须是 8 的倍数（ChemicaLite 的 `rdtree` 约束）；不合法时会在定义模型时抛出 `ValueError`。
+- `molecule` accepts a SMILES string, an `rdkit.Chem.Mol`, or `None` when the column is nullable. Invalid SMILES raise `ValueError`.
+- Substructure and similarity search validate their inputs. `threshold` must be between `0.0` and `1.0`.
+- `id_col` must be the model's single-column integer primary key. Missing or incompatible configured columns raise `ValueError` when the model is defined.
+- `enable_chem_search` creates the index tables and triggers automatically. Do not modify `str_idx_*` or `sim_idx_*` by hand.
+- A similarity threshold of `0.0` includes every indexed molecule, including zero-similarity matches. Because ChemicaLite's `rdtree_tanimoto` omits zero-similarity rows, this case scans all similarity fingerprints instead of using the index prefilter; use a positive threshold when index acceleration matters.
+- Changing `fp_bits` or `fp_radius` requires an index rebuild. Set the new values on `@enable_chem_search`, then call `rebuild_index`; this also updates the triggers to the new configuration. Dropping the model table with SQLAlchemy metadata also removes its index tables.
+- `rebuild_index` expects a SQLAlchemy `Connection` and skips records with a `NULL` molecule.
+- `fp_bits` must be a multiple of 8, a constraint of ChemicaLite's `rdtree`. An invalid value raises `ValueError` when the model is defined.
 
-## 查询性能基准
+## Query performance benchmarks
 
-`benchmarks/benchmark_queries.py` 在同一批数据上交替运行改造前的原始 SQL 与新的查询接口，并核对两者返回的 id（包括前 10 名的顺序）完全一致。脚本接受包含 `smiles` 列的 gzip CSV：
+`benchmarks/benchmark_queries.py` alternates between the original SQL and the new query API on the same data. It verifies that both return the same IDs, including the order of the top 10. The script accepts a gzip-compressed CSV with a `smiles` column:
 
 ```bash
 pixi run -e test python benchmarks/benchmark_queries.py chembl_5thresh.csv.gz --limit 5000 --repeat 5
 ```
 
-环境：WSL2 x86_64、AMD Ryzen 7 4800U、Python 3.12.16、SQLAlchemy 2.1.10、RDKit 2024.09.6、ChemicaLite 2024.05.1。数据为公开 ChEMBL 分子的 gzip CSV（`chembl_5thresh.csv.gz`，SHA-256 `84724fc5967c7e4a750d458bf9937b8bd0a9171f5b0b6b1551b7d70487b4295b`），按文件顺序取前 5000 个 RDKit 可解析的分子。使用内存 SQLite，载入和建索引耗时 5035 ms，不计入查询时间。
+Environment: WSL2 x86_64, AMD Ryzen 7 4800U, Python 3.12.16, SQLAlchemy 2.1.10, RDKit 2024.09.6 and ChemicaLite 2024.05.1. The data is a public ChEMBL gzip CSV (`chembl_5thresh.csv.gz`, SHA-256 `84724fc5967c7e4a750d458bf9937b8bd0a9171f5b0b6b1551b7d70487b4295b`), taking the first 5000 RDKit-parseable molecules in file order. SQLite runs in memory; loading and index construction took 5035 ms and is excluded from query timings.
 
-每次查询包含 SQL 执行和 ORM 对象加载；基线与新接口在同一数据库上先预热，再交替先后顺序各跑 5 次，取中位数。脚本断言基线与新接口返回的 id 集合一致，Top 10 断言 id 顺序一致。基线是改造前的原始 SQL；Top 10 基线需要在 `ORDER BY` 中从源分子的 `molecule` 重新计算候选指纹，新接口使用索引表已存的 `fp` 以及只计算一次的查询指纹。
+Each query includes SQL execution and ORM object loading. The baseline and the new API are warmed up on the same database, then run five times each in alternating order; the table reports the median. The script asserts that both return the same ID set and the same ID order for the top 10. The baseline is the original SQL from before the change. To rank the top 10, it recomputed candidate fingerprints from the source molecule's `molecule` column in `ORDER BY`; the new API uses the `fp` already stored in the index table and a query fingerprint computed only once.
 
-**子结构查询（全部匹配，按 id 排序）**
+**Substructure search (all matches, ordered by id)**
 
-| SMILES | 匹配数 | 基线 ms | 新接口 ms | 加速 |
+| SMILES | Matches | Baseline ms | New API ms | Speedup |
 |---|---:|---:|---:|---:|
 | `c1ccccc1` | 4519 | 424.34 | 419.56 | 1.01× |
 | `C(=O)O` | 732 | 82.32 | 80.16 | 1.03× |
@@ -160,11 +162,11 @@ pixi run -e test python benchmarks/benchmark_queries.py chembl_5thresh.csv.gz --
 | `C1CCNCC1` | 929 | 115.76 | 115.72 | 1.00× |
 | `c1ccncc1` | 913 | 90.03 | 89.43 | 1.01× |
 
-子结构查询保持原执行路径，只是可以直接链式构造查询；性能在测量波动范围内持平。
+Substructure search keeps its original execution path; the change only makes the query directly chainable. Performance is flat within measurement variation.
 
-**相似度查询（全部匹配，按 id 排序）**
+**Similarity search (all matches, ordered by id)**
 
-| 查询 | 阈值 | 匹配数 | 基线 ms | 新接口 ms | 加速 |
+| Query | Threshold | Matches | Baseline ms | New API ms | Speedup |
 |---|---:|---:|---:|---:|---:|
 | ethanol | 0.2 | 3 | 1.14 | 0.91 | 1.26× |
 | benzene | 0.3 | 0 | 0.24 | 0.12 | 1.96× |
@@ -177,11 +179,11 @@ pixi run -e test python benchmarks/benchmark_queries.py chembl_5thresh.csv.gz --
 | dataset[3750] | 0.2 | 117 | 8.16 | 7.68 | 1.06× |
 | dataset[4999] | 0.2 | 276 | 16.84 | 16.29 | 1.03× |
 
-无序相似度查询整体小幅改善；没有匹配的查询只耗时零点几毫秒，倍数主要用于观察开销变化，不能当作大查询加速。
+Unranked similarity search improves slightly overall. Queries with no matches take only fractions of a millisecond, so their ratios mostly measure overhead and should not be read as speedups for large queries.
 
-**相似度 Top 10（精确分数降序，同分按 id）**
+**Similarity top 10 (descending exact score, ties by id)**
 
-| 查询 | 匹配数 | 基线 ms | 新接口 ms | 加速 |
+| Query | Matches | Baseline ms | New API ms | Speedup |
 |---|---:|---:|---:|---:|
 | ethanol | 3 | 1.31 | 0.88 | 1.48× |
 | benzene | 0 | 0.31 | 0.14 | 2.19× |
@@ -194,6 +196,6 @@ pixi run -e test python benchmarks/benchmark_queries.py chembl_5thresh.csv.gz --
 | dataset[3750] | 117 | 12.97 | 3.70 | 3.50× |
 | dataset[4999] | 276 | 26.74 | 4.25 | 6.29× |
 
-Top 10 的中位加速为 **3.25×**；匹配数 90 以上的查询为 3.0–12.9×。收益来自两点：查询指纹只在 Python 侧计算一次并以参数绑定；排序使用索引表中的指纹，不再逐候选从源分子重新生成指纹。分数仍是精确的 `bfp_tanimoto`，不是近似排序。
+The median top-10 speedup is **3.25×**; queries with at least 90 matches range from 3.0× to 12.9×. This comes from two changes: the query fingerprint is computed once in Python and passed as a parameter, and ranking uses the fingerprint stored in the index table instead of regenerating it from each source molecule. Scores are still exact `bfp_tanimoto` values, not approximate rankings.
 
-这是单机、单次数据集样本上的结果，用于验证优化方向和量级，不代表所有数据集或硬件的固定加速比。完整记录也保存在 [benchmarks/RESULTS.md](benchmarks/RESULTS.md)。
+These results come from a single dataset sample on one machine. They establish the direction and rough size of the improvement, not a fixed speedup across all datasets or hardware. Additional checks at 10,000 and 20,000 molecules keep the top-10 median gain at 3.3×–4.0× while substructure and unranked similarity stay flat. The full record, including the scaling table, is in [benchmarks/RESULTS.md](benchmarks/RESULTS.md).
