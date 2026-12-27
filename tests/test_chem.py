@@ -1,9 +1,11 @@
+from unittest.mock import patch
+
 import pytest
 from rdkit import Chem
 from rdkit.Chem import rdFingerprintGenerator
 from sqlalchemy import create_engine, event, inspect, select, text
 from sqlalchemy.exc import StatementError
-from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column
+from sqlalchemy.orm import DeclarativeBase, Mapped, Session, load_only, mapped_column
 
 from chemicalite_orm.search import (
     _query_bfp,
@@ -378,3 +380,140 @@ def test_invalid_index_columns_rejected_at_definition():
             id: Mapped[int] = mapped_column(primary_key=True)
             molecule: Mapped[Mol] = mapped_column(Mol)
             label: Mapped[int]
+
+
+def test_invalid_molecule_column_type_rejected():
+    with pytest.raises(ValueError, match="Mol type"):
+        @enable_chem_search()
+        class StringMolecule(Base):
+            __tablename__ = "invalid_search_mol_type"
+            id: Mapped[int] = mapped_column(primary_key=True)
+            molecule: Mapped[str]
+
+
+def test_similarity_accepts_rdkit_mol_query(session):
+    query = Chem.MolFromSmiles("CCO")
+    rows = session.scalars(Compound.similar_to(query, 0.2).order_by_similarity()).all()
+    assert [row.name for row in rows] == ["ethanol", "ether"]
+    with pytest.raises(ValueError, match="at least one atom"):
+        Compound.similar_to(Chem.Mol(), 0.2)
+    with pytest.raises(ValueError, match="SMARTS/query"):
+        Compound.similar_to(Chem.MolFromSmarts("c1ccccc1"), 0.2)
+    with pytest.raises(TypeError):
+        Compound.similar_to(123, 0.2)
+    with pytest.raises(TypeError):
+        Compound.similar_to("", 0.2)
+
+
+def test_order_by_similarity_is_idempotent(session):
+    stmt = Compound.similar_to("CCO", 0.2).order_by_similarity().order_by_similarity()
+    assert len(stmt._order_by_clauses) == 2
+    assert [row.name for row in session.scalars(stmt.limit(2))] == ["ethanol", "ether"]
+
+
+def test_condition_helpers_support_offset_options_and_select(session):
+    rows = session.scalars(
+        Compound.has_substructure("c1ccccc1")
+        .order_by(Compound.name)
+        .offset(1)
+        .limit(1)
+    ).all()
+    assert [row.name for row in rows] == ["phenol"]
+
+    rows = session.scalars(
+        Compound.similar_to("CCO", 0.2)
+        .options(load_only(Compound.name))
+        .order_by(Compound.name)
+    ).all()
+    assert [row.name for row in rows] == ["ethanol", "ether"]
+
+    stmt = Compound.similar_to("CCO", 0.2).select()
+    assert [
+        row.name for row in session.scalars(stmt.order_by(Compound.name))
+    ] == ["ethanol", "ether"]
+
+
+def test_rebuild_index_failure_preserves_previous_index(session):
+    with patch(
+        "chemicalite_orm.search.create_index_tables",
+        side_effect=RuntimeError("boom"),
+    ):
+        with pytest.raises(RuntimeError, match="boom"):
+            Compound.rebuild_index(session.connection())
+    names = session.execute(
+        select(Compound.name)
+        .where(Compound.has_substructure("CCO"))
+        .order_by(Compound.name)
+    ).scalars().all()
+    assert names == ["ethanol", "ether"]
+
+
+def test_raw_drop_table_discards_stale_index_tables():
+    engine = make_engine()
+    Base.metadata.create_all(engine)
+    with Session(engine) as session:
+        session.add(Compound(id=1, name="ethanol", molecule="CCO"))
+        session.commit()
+    with engine.begin() as conn:
+        conn.execute(text("DROP TABLE compound"))
+    Base.metadata.create_all(engine)
+    with Session(engine) as session:
+        session.add(Compound(id=1, name="benzene", molecule="c1ccccc1"))
+        session.commit()
+        assert [
+            row.name for row in session.scalars(Compound.has_substructure("CCO").select())
+        ] == []
+        assert [
+            row.name
+            for row in session.scalars(Compound.has_substructure("c1ccccc1").select())
+        ] == ["benzene"]
+        assert [
+            row.name
+            for row in session.scalars(
+                Compound.similar_to("CCO", 0.0).order_by_similarity()
+            )
+        ] == ["benzene"]
+    engine.dispose()
+
+
+def test_reserved_identifiers_and_custom_columns_are_quoted():
+    class QuotedBase(DeclarativeBase):
+        pass
+
+    @enable_chem_search(mol_col="select", id_col="order", fp_bits=64, fp_radius=2)
+    class Quoted(QuotedBase):
+        __tablename__ = "group order"
+        order: Mapped[int] = mapped_column("order", primary_key=True)
+        select: Mapped[Mol] = mapped_column("select", Mol)
+        name: Mapped[str] = mapped_column('na"me')
+
+    engine = make_engine()
+    QuotedBase.metadata.create_all(engine)
+    with Session(engine) as session:
+        session.add_all(
+            [
+                Quoted(order=1, select="CCO", name="ethanol"),
+                Quoted(order=2, select="c1ccccc1", name="benzene"),
+            ]
+        )
+        session.commit()
+        assert [
+            row.name for row in session.scalars(Quoted.has_substructure("CCO").select())
+        ] == ["ethanol"]
+        assert [
+            row.name
+            for row in session.scalars(
+                Quoted.similar_to("CCO", 0.1).order_by_similarity()
+            )
+        ] == ["ethanol"]
+        row = session.get(Quoted, 1)
+        row.select = "c1ccccc1"
+        session.commit()
+        assert [
+            row.name for row in session.scalars(Quoted.has_substructure("CCO").select())
+        ] == []
+        assert sorted(
+            row.name
+            for row in session.scalars(Quoted.has_substructure("c1ccccc1").select())
+        ) == ["benzene", "ethanol"]
+    engine.dispose()

@@ -160,6 +160,8 @@ matches = session.scalars(
 
 ### 4. Similarity search
 
+`similar_to()` accepts either a SMILES string or an RDKit `Chem.Mol`, just like `has_substructure()`.
+
 ```python
 with SessionLocal() as session:
     compounds = session.scalars(

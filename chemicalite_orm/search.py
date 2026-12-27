@@ -9,6 +9,8 @@ from sqlalchemy.orm import DeclarativeBase
 from rdkit import Chem
 from rdkit.Chem import rdFingerprintGenerator
 
+from .types import Mol
+
 
 def _quote(identifier: str) -> str:
     return '"' + identifier.replace('"', '""') + '"'
@@ -70,7 +72,11 @@ class _ChemSelect(Select):
             raise AttributeError(
                 "order_by_similarity() is only available for similar_to()"
             )
-        return self.order_by(score().desc(), self._chem_id.asc())
+        if getattr(self, "_chem_similarity_ordered", False):
+            return self
+        stmt = self.order_by(score().desc(), self._chem_id.asc())
+        stmt._chem_similarity_ordered = True
+        return stmt
 
 
 class _ChemCondition:
@@ -152,6 +158,10 @@ def enable_chem_search(
             raise ValueError(f"{cls.__name__} has no id column {id_col!r}")
         id_column = cls.__table__.c[id_col]
         mol_column = cls.__table__.c[mol_col]
+        if not isinstance(mol_column.type, Mol):
+            raise ValueError(
+                f"{cls.__name__} molecule column {mol_col!r} must use the Mol type"
+            )
         try:
             integer_id = id_column.type.python_type is int
         except NotImplementedError:
@@ -225,11 +235,12 @@ def enable_chem_search(
 
         def similar_to(
             cls_,
-            query_smiles: str,
+            query_smiles: Union[str, Chem.Mol],
             threshold: float = 0.7,
         ) -> _ChemCondition:
             """Rows with Morgan Tanimoto similarity >= ``threshold``.
 
+            ``query_smiles`` may be a SMILES string or an RDKit molecule.
             ``rdtree_tanimoto`` performs an indexed threshold search on the
             Morgan fingerprints; ``bfp_tanimoto`` is evaluated afterwards on
             the candidate set so the returned rows are exact. To rank the
@@ -237,11 +248,27 @@ def enable_chem_search(
             query methods (``where``, ``order_by``, ``limit``, ...) are
             available directly.
             """
-            if not isinstance(query_smiles, str) or not query_smiles:
-                raise TypeError("query_smiles must be a non-empty string")
-            query_mol_obj = Chem.MolFromSmiles(query_smiles)
-            if query_mol_obj is None:
-                raise ValueError(f"invalid SMILES: {query_smiles!r}")
+            if isinstance(query_smiles, str):
+                if not query_smiles:
+                    raise TypeError(
+                        "query_smiles must be a non-empty SMILES string or an RDKit Mol"
+                    )
+                query_mol_obj = Chem.MolFromSmiles(query_smiles)
+                if query_mol_obj is None:
+                    raise ValueError(f"invalid SMILES: {query_smiles!r}")
+            elif isinstance(query_smiles, Chem.Mol):
+                query_mol_obj = query_smiles
+            else:
+                raise TypeError(
+                    "query_smiles must be a non-empty SMILES string or an RDKit Mol"
+                )
+            if query_mol_obj.GetNumAtoms() == 0:
+                raise ValueError("query molecule must contain at least one atom")
+            if query_mol_obj.HasQuery():
+                raise ValueError(
+                    "similarity query must be a concrete molecule, "
+                    "not a SMARTS/query molecule"
+                )
             if isinstance(threshold, bool) or not isinstance(threshold, (int, float)):
                 raise TypeError("threshold must be a number")
             if not 0.0 <= float(threshold) <= 1.0:
@@ -298,6 +325,13 @@ def enable_chem_search(
 
         @event.listens_for(cls.__table__, "after_create")
         def _create_index_tables(target, connection, **kw):
+            # A table dropped outside SQLAlchemy's metadata leaves its rdtree
+            # tables behind; the newly created table starts empty, so any
+            # existing index rows are stale. Remove them before recreating.
+            for index_table in (str_idx_table, sim_idx_table):
+                connection.execute(
+                    text(f"DROP TABLE IF EXISTS {_quote(index_table)}")
+                )
             create_index_tables(
                 connection,
                 table_name=table_name,
@@ -452,34 +486,44 @@ def rebuild_index_tables(
     mol_q = _quote(mol_col)
     id_q = _quote(id_col)
 
-    connection.execute(text(f"DROP TABLE IF EXISTS {str_q}"))
-    connection.execute(text(f"DROP TABLE IF EXISTS {sim_q}"))
-    create_index_tables(
-        connection,
-        table_name=table_name,
-        mol_col=mol_col,
-        id_col=id_col,
-        bits=bits,
-        radius=radius,
+    transaction = (
+        connection.begin_nested() if connection.in_transaction() else connection.begin()
     )
+    with transaction:
+        connection.execute(text(f"DROP TABLE IF EXISTS {str_q}"))
+        connection.execute(text(f"DROP TABLE IF EXISTS {sim_q}"))
+        create_index_tables(
+            connection,
+            table_name=table_name,
+            mol_col=mol_col,
+            id_col=id_col,
+            bits=bits,
+            radius=radius,
+        )
 
-    rows = connection.execute(
-        text(f"SELECT {id_q}, {mol_q} FROM {table_q} ORDER BY {id_q}")
-    ).fetchall()
-    for rowid, mol_value in rows:
-        if mol_value is None:
-            continue
-        connection.execute(
-            text(
-                f"INSERT INTO {str_q}(id, fp) "
-                f"VALUES (:rowid, mol_pattern_bfp(:mol, {bits}))"
-            ),
-            {"rowid": rowid, "mol": mol_value},
-        )
-        connection.execute(
-            text(
-                f"INSERT INTO {sim_q}(id, fp) "
-                f"VALUES (:rowid, mol_morgan_bfp(:mol, {radius}, {bits}))"
-            ),
-            {"rowid": rowid, "mol": mol_value},
-        )
+        rows = connection.execute(
+            text(f"SELECT {id_q}, {mol_q} FROM {table_q} ORDER BY {id_q}")
+        ).fetchall()
+        str_rows = []
+        sim_rows = []
+        for rowid, mol_value in rows:
+            if mol_value is None:
+                continue
+            params = {"rowid": rowid, "mol": mol_value}
+            str_rows.append(params)
+            sim_rows.append(params)
+        if str_rows:
+            connection.execute(
+                text(
+                    f"INSERT INTO {str_q}(id, fp) "
+                    f"VALUES (:rowid, mol_pattern_bfp(:mol, {bits}))"
+                ),
+                str_rows,
+            )
+            connection.execute(
+                text(
+                    f"INSERT INTO {sim_q}(id, fp) "
+                    f"VALUES (:rowid, mol_morgan_bfp(:mol, {radius}, {bits}))"
+                ),
+                sim_rows,
+            )

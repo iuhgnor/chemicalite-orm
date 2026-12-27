@@ -1,6 +1,32 @@
-from rdkit import Chem
+from rdkit import Chem, DataStructs
 from sqlalchemy import func
 from sqlalchemy.types import UserDefinedType
+
+_BFP_HEADER = b"BFP\0"
+
+
+def _encode_bfp(fingerprint) -> memoryview:
+    bits = fingerprint.GetNumBits()
+    payload = bytearray((bits + 7) // 8)
+    for bit in fingerprint.GetOnBits():
+        payload[bit // 8] |= 1 << (bit % 8)
+    return memoryview(_BFP_HEADER + bytes(payload))
+
+
+def _decode_bfp(value) -> DataStructs.ExplicitBitVect:
+    raw = bytes(value)
+    if not raw.startswith(_BFP_HEADER):
+        raise ValueError("invalid BFP payload")
+    payload = raw[len(_BFP_HEADER):]
+    bits = len(payload) * 8
+    fingerprint = DataStructs.ExplicitBitVect(bits)
+    for index, byte in enumerate(payload):
+        if not byte:
+            continue
+        for offset in range(8):
+            if byte & (1 << offset):
+                fingerprint.SetBit(index * 8 + offset)
+    return fingerprint
 
 
 class Mol(UserDefinedType):
@@ -45,3 +71,26 @@ class Bfp(UserDefinedType):
 
     def get_col_spec(self, **kw):
         return "bfp"
+
+    def bind_processor(self, dialect):
+        def process(value):
+            if value is None:
+                return None
+            if isinstance(value, (bytes, bytearray, memoryview)):
+                return memoryview(value)
+            if hasattr(value, "GetNumBits") and hasattr(value, "GetOnBits"):
+                return _encode_bfp(value)
+            raise TypeError(
+                "expected RDKit fingerprint, bytes or None, "
+                f"got {type(value).__name__}"
+            )
+
+        return process
+
+    def result_processor(self, dialect, coltype):
+        def process(value):
+            if value is None:
+                return None
+            return _decode_bfp(value)
+
+        return process

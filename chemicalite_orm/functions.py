@@ -4,8 +4,13 @@ Function names follow the names registered by the ``chemicalite`` SQLite
 extension (2024.05.1). ``mol_prop_list`` and ``mol_replace_substructs`` are
 virtual-table modules in the extension rather than scalar functions, so they
 are intentionally not exposed as scalar GenericFunctions.
+
+RDKit ``Mol`` and fingerprint objects passed as arguments are coerced to the
+corresponding ``Mol``/``Bfp`` column types before binding.
 """
 
+from rdkit import Chem
+from sqlalchemy import type_coerce
 from sqlalchemy.dialects.sqlite import BLOB
 from sqlalchemy.sql import functions
 from sqlalchemy.types import TEXT, Float, Integer
@@ -121,8 +126,23 @@ _FUNCTIONS = [
 ]
 
 
+def _coerce_argument(value):
+    if isinstance(value, Chem.Mol):
+        return type_coerce(value, Mol)
+    if hasattr(value, "GetNumBits") and hasattr(value, "GetOnBits"):
+        return type_coerce(value, Bfp)
+    return value
+
+
 def _make_function(name, return_type, doc):
     attributes = {"name": name, "inherit_cache": True}
+
+    def __init__(self, *clauses, **kwargs):
+        functions.GenericFunction.__init__(
+            self, *(_coerce_argument(clause) for clause in clauses), **kwargs
+        )
+
+    attributes["__init__"] = __init__
     docs = []
     if doc is not None:
         docs.append(doc)
