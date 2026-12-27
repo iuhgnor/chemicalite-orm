@@ -156,7 +156,25 @@ matches = session.scalars(
 - `adjust=Chem.AdjustQueryParameters(...)` applies the configured options, including generic atoms/bonds, degree constraints, and ring constraints. See the [RDKit `AdjustQueryProperties` documentation](https://www.rdkit.org/docs/source/rdkit.Chem.rdmolops.html#rdkit.Chem.rdmolops.AdjustQueryProperties).
 - The caller's RDKit molecule is not modified. The query is adjusted and serialized once in Python, then sent to SQLite as a single binary bound parameter reused by the index prefilter and the exact `mol_is_substruct` check.
 
-`has_substructure()` does not expose RDKit's `SubstructMatchParameters`, so chirality and other post-match filters are not configurable yet.
+#### Chirality and RDKit match parameters
+
+Pass a `Chem.SubstructMatchParameters` object via `match_params` to apply RDKit's full post-match options, such as chirality. This needs RDKit helper functions registered once on the engine (or connection):
+
+```python
+from rdkit import Chem
+from chemicalite_orm import register_rdkit_functions
+
+register_rdkit_functions(engine)
+
+params = Chem.SubstructMatchParameters()
+params.useChirality = True
+rows = session.scalars(
+    Compound.has_substructure("C[C@H](O)F", match_params=params)
+    .order_by(Compound.name)
+).all()
+```
+
+The rdtree pattern-fingerprint prefilter still runs in SQL; candidate rows are then verified by an RDKit-backed SQLite function using the supplied parameters. Serialized options include `useChirality`, `useEnhancedStereo`, `specifiedStereoQueryMatchesUnspecified`, `useGenericMatchers`, `useQueryQueryMatches`, `recursionPossible`, `maxMatches`, `maxRecursiveMatches`, `uniquify`, `numThreads`, `aromaticMatchesConjugated`, `atomProperties` and `bondProperties`. Custom `setExtraFinalCheck` callbacks cannot cross the SQLite boundary and are not applied. If the helper functions are not registered, SQLite raises `no such function: chemicalite_rdkit_is_substruct`.
 
 #### Superstructure and exact matching
 

@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import json
 import re
 from typing import Any, Union
 
 from sqlalchemy import LargeBinary, Select, bindparam, column, event, func, select, table, text
+from sqlalchemy.engine import Connection, Engine
 from sqlalchemy.orm import DeclarativeBase
 from rdkit import Chem
 from rdkit.Chem import MACCSkeys, rdFingerprintGenerator
@@ -80,6 +82,76 @@ def _fingerprint_sql(mol_expr: str, fp_type: str, bits: int, radius: int) -> str
     raise ValueError(
         f"fp_type must be one of {', '.join(_FINGERPRINT_TYPES)}"
     )
+
+
+_RDKIT_UDF_NAME = "chemicalite_rdkit_is_substruct"
+_MATCH_PARAM_SCALAR_FIELDS = (
+    "aromaticMatchesConjugated",
+    "maxMatches",
+    "maxRecursiveMatches",
+    "numThreads",
+    "recursionPossible",
+    "specifiedStereoQueryMatchesUnspecified",
+    "uniquify",
+    "useChirality",
+    "useEnhancedStereo",
+    "useGenericMatchers",
+    "useQueryQueryMatches",
+)
+_MATCH_PARAM_VECTOR_FIELDS = ("atomProperties", "bondProperties")
+
+
+def _serialize_match_params(params: Chem.SubstructMatchParameters) -> str:
+    if not isinstance(params, Chem.SubstructMatchParameters):
+        raise TypeError("match_params must be a Chem.SubstructMatchParameters")
+    data = {}
+    for field in _MATCH_PARAM_SCALAR_FIELDS:
+        data[field] = getattr(params, field)
+    for field in _MATCH_PARAM_VECTOR_FIELDS:
+        data[field] = list(getattr(params, field))
+    return json.dumps(data, sort_keys=True)
+
+
+def _rdkit_is_substruct_udf(target_binary, query_binary, params_json):
+    if target_binary is None or query_binary is None:
+        return 0
+    target = Chem.Mol(bytes(target_binary))
+    query = Chem.Mol(bytes(query_binary))
+    params = Chem.SubstructMatchParameters()
+    data = json.loads(params_json)
+    for field in _MATCH_PARAM_SCALAR_FIELDS:
+        if field in data:
+            setattr(params, field, data[field])
+    for field in _MATCH_PARAM_VECTOR_FIELDS:
+        value = data.get(field)
+        if value:
+            setattr(params, field, value)
+    return int(target.HasSubstructMatch(query, params))
+
+
+def _register_rdkit_udf(dbapi_connection) -> None:
+    dbapi_connection.create_function(
+        _RDKIT_UDF_NAME, 3, _rdkit_is_substruct_udf, deterministic=True
+    )
+
+
+def register_rdkit_functions(target) -> None:
+    """Register RDKit SQL functions on a SQLAlchemy Engine or Connection.
+
+    Call this before using ``has_substructure(..., match_params=...)``.
+    The registered UDF applies RDKit's full ``SubstructMatchParameters``
+    (chirality, stereo, match limits, query-query matching and so on) to
+    candidate rows that passed the fingerprint prefilter.
+    """
+    if isinstance(target, Engine):
+        @event.listens_for(target, "connect")
+        def _on_connect(dbapi_connection, connection_record):
+            _register_rdkit_udf(dbapi_connection)
+        return
+    if isinstance(target, Connection):
+        _register_rdkit_udf(target.connection.dbapi_connection)
+        return
+    raise TypeError("target must be a SQLAlchemy Engine or Connection")
 
 
 def _metric_functions(metric: str):
@@ -363,6 +435,7 @@ def enable_chem_search(
             submol_smiles: Union[str, Chem.Mol],
             *,
             adjust: Union[bool, Chem.AdjustQueryParameters, None] = None,
+            match_params: Union[Chem.SubstructMatchParameters, None] = None,
         ) -> _ChemCondition:
             """Rows whose molecule contains the query as a substructure.
 
@@ -377,26 +450,58 @@ def enable_chem_search(
             degree constraints, and ring constraints. The default,
             ``adjust=None``, preserves the query without adjustment.
 
+            Pass ``match_params=Chem.SubstructMatchParameters(...)`` to apply
+            RDKit's full post-match parameters such as ``useChirality=True``.
+            This requires calling :func:`register_rdkit_functions` on the
+            SQLAlchemy engine or connection first.
+
             The returned condition supports ``where``, ``order_by`` and
             ``limit`` directly, or :meth:`select` for the whole query.
             """
             query_mol = _prepare_substructure_query(submol_smiles, adjust)
+            match_params_json = (
+                None
+                if match_params is None
+                else _serialize_match_params(match_params)
+            )
             query_expr = _bound_mol_expr(query_mol, "_chem_substructure_query")
 
             def candidate_ids():
                 src = cls.__table__.alias("_chem_src")
+                criteria = [
+                    str_index.c.fp.op("MATCH")(
+                        func.rdtree_subset(
+                            func.mol_pattern_bfp(query_expr, bits)
+                        )
+                    )
+                ]
+                if match_params_json is None:
+                    criteria.append(
+                        func.mol_is_substruct(src.c[mol_col], query_expr)
+                    )
+                else:
+                    criteria.append(
+                        func.chemicalite_rdkit_is_substruct(
+                            func.mol_to_binary_mol(src.c[mol_col]),
+                            bindparam(
+                                "_chem_match_query",
+                                value=query_mol.ToBinary(),
+                                type_=LargeBinary,
+                                unique=True,
+                            ),
+                            bindparam(
+                                "_chem_match_params",
+                                value=match_params_json,
+                                unique=True,
+                            ),
+                        )
+                        == 1
+                    )
                 return (
                     select(str_index.c.id)
                     .select_from(str_index)
                     .join(src, src.c[id_col] == str_index.c.id)
-                    .where(
-                        str_index.c.fp.op("MATCH")(
-                            func.rdtree_subset(
-                                func.mol_pattern_bfp(query_expr, bits)
-                            )
-                        ),
-                        func.mol_is_substruct(src.c[mol_col], query_expr),
-                    )
+                    .where(*criteria)
                 )
 
             # IN keeps the existing form composable with any outer SELECT.
