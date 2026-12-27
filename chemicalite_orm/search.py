@@ -158,13 +158,23 @@ class _ChemSelect(Select):
             stmt._chem_similarity_ordered = True
         return stmt
 
+    def with_entities(self, *entities):
+        return self.with_only_columns(*entities)
+
+    def count(self):
+        """Return a SELECT that counts the rows of this query."""
+        subquery = self.order_by(None).subquery()
+        return select(func.count()).select_from(subquery)
+
 
 class _ChemCondition:
     """A chemical predicate that can also start an ORM query.
 
     SQLAlchemy uses ``__clause_element__`` when the object is placed in a
-    ``WHERE`` clause. Query methods build a ``SELECT`` for the decorated model;
-    use :meth:`select` to reach any SQLAlchemy option not exposed here.
+    ``WHERE`` clause. Query methods build a ``SELECT`` for the decorated model
+    and mirror common ``Select`` chaining (where, join, group_by, having,
+    distinct, limit, offset, filter_by, with_only_columns, count, ...); use
+    :meth:`select` to reach any SQLAlchemy option not exposed here.
     """
 
     __slots__ = ("_condition", "_select")
@@ -186,6 +196,30 @@ class _ChemCondition:
     def order_by(self, *criteria):
         return self._select().order_by(*criteria)
 
+    def join(self, target, onclause=None, **kwargs):
+        return self._select().join(target, onclause, **kwargs)
+
+    def outerjoin(self, target, onclause=None, **kwargs):
+        return self._select().outerjoin(target, onclause, **kwargs)
+
+    def group_by(self, *criteria):
+        return self._select().group_by(*criteria)
+
+    def having(self, *criteria):
+        return self._select().having(*criteria)
+
+    def distinct(self, *expr):
+        return self._select().distinct(*expr)
+
+    def filter_by(self, **kwargs):
+        return self._select().filter_by(**kwargs)
+
+    def with_only_columns(self, *entities):
+        return self._select().with_only_columns(*entities)
+
+    def with_entities(self, *entities):
+        return self._select().with_only_columns(*entities)
+
     def limit(self, limit):
         return self._select().limit(limit)
 
@@ -202,6 +236,10 @@ class _ChemCondition:
     def with_similarity_score(self, label: str = "similarity"):
         """Select model rows together with their similarity score."""
         return self._select().with_similarity_score(label)
+
+    def count(self):
+        """Return a SELECT that counts the rows of this query."""
+        return self._select().count()
 
 
 def enable_chem_search(

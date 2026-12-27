@@ -205,6 +205,24 @@ The similarity query fingerprint is computed once in Python from the configured 
 
 ![Search results](./examples/images/5.png)
 
+### Query chaining helpers
+
+The conditions returned by `has_substructure()` and `similar_to()` also expose common `Select` chaining directly:
+
+- `.join()`, `.outerjoin()`, `.group_by()`, `.having()`, `.distinct()`, `.filter_by()`, `.with_only_columns()` and the `.with_entities()` alias
+- `.order_by_similarity()` and `.with_similarity_score()` on `similar_to()` queries
+- `.count()`, which returns a `SELECT` producing the row count:
+
+```python
+count = session.scalar(
+    Compound.similar_to("CCO", 0.2)
+    .where(Compound.name != "unknown")
+    .count()
+)
+```
+
+Use `.select()` when you need a SQLAlchemy option that is not wrapped directly.
+
 ## Notes
 
 - `molecule` accepts a SMILES string, an `rdkit.Chem.Mol`, or `None` when the column is nullable. Invalid SMILES raise `ValueError`.
