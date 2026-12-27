@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from typing import Any, Union
 
 from sqlalchemy import LargeBinary, Select, bindparam, column, event, func, select, table, text
@@ -601,6 +602,52 @@ def enable_chem_search(
             )
 
         cls.rebuild_index = rebuild_index  # type: ignore[attr-defined]
+
+        def validate_index(cls_, connection) -> list[str]:
+            """Return mismatches between the model config and live indexes."""
+            return validate_index_tables(
+                connection,
+                table_name=table_name,
+                mol_col=mol_col,
+                id_col=id_col,
+                bits=bits,
+                radius=radius,
+                fp_type=fp_type,
+            )
+
+        def ensure_index(cls_, connection) -> bool:
+            """Rebuild the indexes if they are missing or out of date.
+
+            Returns ``True`` when a rebuild was performed and ``False``
+            when the existing tables and triggers already match the model
+            configuration.
+            """
+            issues = validate_index_tables(
+                connection,
+                table_name=table_name,
+                mol_col=mol_col,
+                id_col=id_col,
+                bits=bits,
+                radius=radius,
+                fp_type=fp_type,
+            )
+            if not issues:
+                return False
+            if _master_sql(connection, "table", table_name) is None:
+                raise ValueError(f"source table {table_name!r} does not exist")
+            rebuild_index_tables(
+                connection,
+                table_name=table_name,
+                mol_col=mol_col,
+                id_col=id_col,
+                bits=bits,
+                radius=radius,
+                fp_type=fp_type,
+            )
+            return True
+
+        cls.validate_index = classmethod(validate_index)  # type: ignore[attr-defined]
+        cls.ensure_index = classmethod(ensure_index)  # type: ignore[attr-defined]
         return cls
 
     return decorator
@@ -615,6 +662,96 @@ def _drop_triggers(connection: Any, table_name: str) -> None:
         connection.execute(
             text(f"DROP TRIGGER IF EXISTS {_quote(prefix + table_name)}")
         )
+
+
+def _master_sql(connection: Any, kind: str, name: str):
+    return connection.execute(
+        text("SELECT sql FROM sqlite_master WHERE type = :kind AND name = :name"),
+        {"kind": kind, "name": name},
+    ).scalars().first()
+
+
+def _normalize_sql(sql: str) -> str:
+    return " ".join(sql.split())
+
+
+def validate_index_tables(
+    connection: Any,
+    *,
+    table_name: str,
+    mol_col: str,
+    id_col: str,
+    bits: int,
+    radius: int,
+    fp_type: str = "morgan",
+) -> list[str]:
+    """Return problems found in the index tables and triggers for a model."""
+    if fp_type not in _FINGERPRINT_TYPES:
+        raise ValueError(
+            f"fp_type must be one of {', '.join(_FINGERPRINT_TYPES)}"
+        )
+    if _master_sql(connection, "table", table_name) is None:
+        return [f"source table {table_name!r} does not exist"]
+
+    str_table, sim_table = _index_names(table_name)
+    issues = []
+    for label, name in (
+        ("substructure index", str_table),
+        ("similarity index", sim_table),
+    ):
+        sql = _master_sql(connection, "table", name)
+        if sql is None:
+            issues.append(f"{label} table {name!r} does not exist")
+            continue
+        match = re.search(r"bits\s*\(\s*(\d+)\s*\)", sql, re.IGNORECASE)
+        if match is None:
+            issues.append(
+                f"{label} table {name!r} has no readable bits(...) configuration"
+            )
+        elif int(match.group(1)) != bits:
+            issues.append(
+                f"{label} table {name!r} uses bits({match.group(1)}), "
+                f"expected bits({bits})"
+            )
+
+    mol_q = _quote(mol_col)
+    id_q = _quote(id_col)
+    str_q = _quote(str_table)
+    sim_q = _quote(sim_table)
+    pattern_call = f"mol_pattern_bfp(NEW.{mol_q}, {bits})"
+    sim_call = _fingerprint_sql(f"NEW.{mol_q}", fp_type, bits, radius)
+    delete_expected = [
+        f"DELETE FROM {str_q} WHERE id = OLD.{id_q}",
+        f"DELETE FROM {sim_q} WHERE id = OLD.{id_q}",
+    ]
+    insert_expected = [
+        f"SELECT NEW.{id_q}, {pattern_call}",
+        f"SELECT NEW.{id_q}, {sim_call}",
+    ]
+    config_description = (
+        f"mol_col={mol_col!r}, id_col={id_col!r}, fp_type={fp_type!r}, "
+        f"fp_bits={bits}, fp_radius={radius}"
+    )
+    for prefix, label in (
+        ("trg_insert_", "insert"),
+        ("trg_delete_", "delete"),
+        ("trg_update_", "update"),
+    ):
+        name = prefix + table_name
+        sql = _master_sql(connection, "trigger", name)
+        if sql is None:
+            issues.append(f"{label} trigger {name!r} does not exist")
+            continue
+        normalized = _normalize_sql(sql)
+        expected = delete_expected if label == "delete" else insert_expected
+        if not all(
+            _normalize_sql(item) in normalized for item in expected
+        ):
+            issues.append(
+                f"{label} trigger {name!r} does not match configured index "
+                f"({config_description})"
+            )
+    return issues
 
 
 def create_index_tables(

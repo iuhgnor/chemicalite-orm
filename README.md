@@ -242,6 +242,30 @@ count = session.scalar(
 
 Use `.select()` when you need a SQLAlchemy option that is not wrapped directly.
 
+### Index validation and configuration changes
+
+Decorated models expose two helpers for keeping the rdtree index tables and triggers in sync with the model configuration:
+
+```python
+issues = Compound.validate_index(connection)  # [] when consistent
+rebuilt = Compound.ensure_index(connection)   # True only if a rebuild was needed
+```
+
+`validate_index()` reports missing index tables or triggers, `bits(...)` mismatches, and trigger definitions that do not match the configured fingerprint settings. It does not report `metric` changes because the metric only affects query scoring, not stored fingerprints.
+
+`ensure_index()` validates first and calls `rebuild_index()` only when something is missing or out of date. A typical migration is:
+
+```python
+@enable_chem_search(fp_type="feat_morgan", fp_bits=1024, fp_radius=3)
+class Compound(Base):
+    ...
+
+with engine.begin() as conn:
+    Compound.ensure_index(conn)
+```
+
+`ensure_index()` raises `ValueError` if the model's source table does not exist yet.
+
 ## Notes
 
 - `molecule` accepts a SMILES string, an `rdkit.Chem.Mol`, or `None` when the column is nullable. Invalid SMILES raise `ValueError`.
@@ -249,7 +273,7 @@ Use `.select()` when you need a SQLAlchemy option that is not wrapped directly.
 - `id_col` must be the model's single-column integer primary key. Missing or incompatible configured columns raise `ValueError` when the model is defined.
 - `enable_chem_search` creates the index tables and triggers automatically. Do not modify `str_idx_*` or `sim_idx_*` by hand.
 - A similarity threshold of `0.0` includes every indexed molecule, including zero-similarity matches. Because ChemicaLite's `rdtree_tanimoto` omits zero-similarity rows, this case scans all similarity fingerprints instead of using the index prefilter; Dice similarity also scans stored fingerprints because rdtree has no Dice access method. Use Tanimoto with a positive threshold when index acceleration matters.
-- Changing `fp_bits`, `fp_radius` or `fp_type` requires an index rebuild. Set the new values on `@enable_chem_search`, then call `rebuild_index`; this also updates the triggers to the new configuration. Dropping the model table with SQLAlchemy metadata also removes its index tables.
+- Changing `fp_bits`, `fp_radius` or `fp_type` requires an index rebuild. Set the new values on `@enable_chem_search`, then call `ensure_index` or `rebuild_index`; this also updates the triggers to the new configuration. Dropping the model table with SQLAlchemy metadata also removes its index tables.
 - `rebuild_index` expects a SQLAlchemy `Connection` and skips records with a `NULL` molecule.
 - `fp_bits` must be a multiple of 8, a constraint of ChemicaLite's `rdtree`. An invalid value raises `ValueError` when the model is defined.
 
