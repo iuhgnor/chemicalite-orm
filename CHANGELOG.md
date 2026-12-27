@@ -1,5 +1,17 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- `MarkushStructure`, an immutable semantic representation for Markush and advanced V3000 query structures. It parses and writes V3000 molblocks, preserves the original input text separately from canonical output, and exposes atoms, bonds, link nodes, R-group definitions and RLOGIC metadata.
+- Construction helpers: `MarkushStructure.from_v3000()`, `from_mol()`, `from_smiles()`, `RGroupMember.from_smiles()` / `from_mol()`, and immutable editing via `with_rgroup()`, `with_position_variation_bond()` and `with_link_node()`.
+- Validation helpers `MarkushStructure.validate()` and `validate_v3000()` reporting errors, warnings and feature detection (query atoms, atom lists, R-groups, position variation, link nodes, S-groups, enhanced stereo).
+
+### Changed
+
+- Moved the README usage guide to `docs/tutorial.md`, added a Markush/V3000 authoring and validation tutorial, and removed `examples/demo.ipynb`.
+
 ## 0.4.0 — 2026-12-27
 
 ### Added
