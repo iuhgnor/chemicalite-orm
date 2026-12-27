@@ -158,6 +158,25 @@ matches = session.scalars(
 
 `has_substructure()` does not expose RDKit's `SubstructMatchParameters`, so chirality and other post-match filters are not configurable yet.
 
+#### Superstructure and exact matching
+
+Two additional condition builders return the same chainable query objects:
+
+```python
+# Rows whose molecule is a substructure of the query
+smaller = session.scalars(
+    Compound.has_superstructure("CC(=O)Oc1ccccc1C(=O)O")
+    .order_by(Compound.name)
+).all()
+
+# Rows canonically identical to the query (equivalent SMILES match)
+same = session.scalars(
+    Compound.exact_match("OCC").order_by(Compound.name)
+).all()
+```
+
+Both accept a SMILES string or a concrete RDKit `Chem.Mol` and reject SMARTS/query molecules. They compare each row with `mol_is_superstruct` / `mol_cmp` without an rdtree fingerprint prefilter, so they scan stored molecules; use `has_substructure()` when the pattern-fingerprint index prefilter is desired.
+
 ### 4. Similarity search
 
 `similar_to()` accepts either a SMILES string or an RDKit `Chem.Mol`, just like `has_substructure()`.

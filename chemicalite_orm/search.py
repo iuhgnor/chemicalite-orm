@@ -89,6 +89,41 @@ def _metric_functions(metric: str):
     raise ValueError("metric must be 'tanimoto' or 'dice'")
 
 
+def _prepare_concrete_query(query: Union[str, Chem.Mol], arg_name: str) -> Chem.Mol:
+    if isinstance(query, str):
+        if not query:
+            raise TypeError(
+                f"{arg_name} must be a non-empty SMILES string or an RDKit Mol"
+            )
+        query_mol = Chem.MolFromSmiles(query)
+        if query_mol is None:
+            raise ValueError(f"invalid SMILES: {query!r}")
+    elif isinstance(query, Chem.Mol):
+        query_mol = query
+    else:
+        raise TypeError(
+            f"{arg_name} must be a non-empty SMILES string or an RDKit Mol"
+        )
+    if query_mol.GetNumAtoms() == 0:
+        raise ValueError("query molecule must contain at least one atom")
+    if query_mol.HasQuery():
+        raise ValueError(
+            "query must be a concrete molecule, not a SMARTS/query molecule"
+        )
+    return query_mol
+
+
+def _bound_mol_expr(query_mol: Chem.Mol, name: str):
+    return func.mol_from_binary_mol(
+        bindparam(
+            name,
+            value=query_mol.ToBinary(),
+            type_=LargeBinary,
+            unique=True,
+        )
+    )
+
+
 def _prepare_substructure_query(
     query: Union[str, Chem.Mol],
     adjust: Union[bool, Chem.AdjustQueryParameters, None],
@@ -157,6 +192,16 @@ class _ChemSelect(Select):
         if getattr(self, "_chem_similarity_ordered", False):
             stmt._chem_similarity_ordered = True
         return stmt
+
+    def filter_by(self, **kwargs):
+        model = getattr(self, "_chem_model", None)
+        if model is None:
+            raise AttributeError(
+                "filter_by() is only available for model queries"
+            )
+        return self.where(
+            *(getattr(model, key) == value for key, value in kwargs.items())
+        )
 
     def with_entities(self, *entities):
         return self.with_only_columns(*entities)
@@ -252,9 +297,10 @@ def enable_chem_search(
 ):
     """Decorate a SQLAlchemy declarative model with chemical search helpers.
 
-    The decorated class gets two search methods, ``has_substructure`` and
-    ``similar_to``. Their results remain valid SQL expressions for
-    ``WHERE`` clauses and can also start a model ``SELECT`` directly. Two
+    The decorated class gets four search methods: ``has_substructure``,
+    ``has_superstructure``, ``exact_match`` and ``similar_to``. Their results
+    remain valid SQL expressions for ``WHERE`` clauses and can also start a
+    model ``SELECT`` directly. Two
     ``rdtree`` virtual tables are created alongside the model's table and kept
     in sync by triggers on insert/update/delete. All column and table names
     are quoted, so reserved or unusual identifiers are safe to use.
@@ -334,14 +380,7 @@ def enable_chem_search(
             ``limit`` directly, or :meth:`select` for the whole query.
             """
             query_mol = _prepare_substructure_query(submol_smiles, adjust)
-            query_expr = func.mol_from_binary_mol(
-                bindparam(
-                    "_chem_substructure_query",
-                    value=query_mol.ToBinary(),
-                    type_=LargeBinary,
-                    unique=True,
-                )
-            )
+            query_expr = _bound_mol_expr(query_mol, "_chem_substructure_query")
 
             def candidate_ids():
                 src = cls.__table__.alias("_chem_src")
@@ -365,9 +404,13 @@ def enable_chem_search(
             # Reusing the condition for convenience queries keeps the
             # substructure SQL identical to the established WHERE form.
             condition = id_column.in_(candidate_ids())
-            return _ChemCondition(
-                condition, lambda: _ChemSelect(cls).where(condition)
-            )
+
+            def build_select():
+                stmt = _ChemSelect(cls).where(condition)
+                stmt._chem_model = cls
+                return stmt
+
+            return _ChemCondition(condition, build_select)
 
         def similar_to(
             cls_,
@@ -385,27 +428,7 @@ def enable_chem_search(
             ``with_similarity_score()`` to select the score alongside each
             model row.
             """
-            if isinstance(query_smiles, str):
-                if not query_smiles:
-                    raise TypeError(
-                        "query_smiles must be a non-empty SMILES string or an RDKit Mol"
-                    )
-                query_mol_obj = Chem.MolFromSmiles(query_smiles)
-                if query_mol_obj is None:
-                    raise ValueError(f"invalid SMILES: {query_smiles!r}")
-            elif isinstance(query_smiles, Chem.Mol):
-                query_mol_obj = query_smiles
-            else:
-                raise TypeError(
-                    "query_smiles must be a non-empty SMILES string or an RDKit Mol"
-                )
-            if query_mol_obj.GetNumAtoms() == 0:
-                raise ValueError("query molecule must contain at least one atom")
-            if query_mol_obj.HasQuery():
-                raise ValueError(
-                    "similarity query must be a concrete molecule, "
-                    "not a SMARTS/query molecule"
-                )
+            query_mol_obj = _prepare_concrete_query(query_smiles, "query_smiles")
             if isinstance(threshold, bool) or not isinstance(threshold, (int, float)):
                 raise TypeError("threshold must be a number")
             if not 0.0 <= float(threshold) <= 1.0:
@@ -454,11 +477,71 @@ def enable_chem_search(
                 )
                 stmt._chem_score = score
                 stmt._chem_id = id_column
+                stmt._chem_model = cls
                 return stmt
 
             return _ChemCondition(id_column.in_(candidate_ids()), build_select)
 
+        def has_superstructure(
+            cls_,
+            query_smiles: Union[str, Chem.Mol],
+        ) -> _ChemCondition:
+            """Rows whose molecule is a substructure of the query molecule.
+
+            This is the reverse direction of ``has_substructure()``: pass a
+            larger query molecule to find stored molecules contained within it.
+            The comparison uses ``mol_is_superstruct`` on every row because
+            ChemicaLite does not provide an rdtree access method for this
+            direction.
+            """
+            query_mol = _prepare_concrete_query(
+                query_smiles, "superstructure_query"
+            )
+            query_expr = _bound_mol_expr(
+                query_mol, "_chem_superstructure_query"
+            )
+
+            def candidate_ids():
+                src = cls.__table__.alias("_chem_src")
+                return select(src.c[id_col]).where(
+                    func.mol_is_superstruct(src.c[mol_col], query_expr)
+                )
+
+            condition = id_column.in_(candidate_ids())
+
+            def build_select():
+                stmt = _ChemSelect(cls).where(condition)
+                stmt._chem_model = cls
+                return stmt
+
+            return _ChemCondition(condition, build_select)
+
+        def exact_match(
+            cls_,
+            query_smiles: Union[str, Chem.Mol],
+        ) -> _ChemCondition:
+            """Rows whose molecule is canonically equal to the query molecule."""
+            query_mol = _prepare_concrete_query(query_smiles, "exact_query")
+            query_expr = _bound_mol_expr(query_mol, "_chem_exact_query")
+
+            def candidate_ids():
+                src = cls.__table__.alias("_chem_src")
+                return select(src.c[id_col]).where(
+                    func.mol_cmp(src.c[mol_col], query_expr) == 0
+                )
+
+            condition = id_column.in_(candidate_ids())
+
+            def build_select():
+                stmt = _ChemSelect(cls).where(condition)
+                stmt._chem_model = cls
+                return stmt
+
+            return _ChemCondition(condition, build_select)
+
         cls.has_substructure = classmethod(has_substructure)  # type: ignore[attr-defined]
+        cls.has_superstructure = classmethod(has_superstructure)  # type: ignore[attr-defined]
+        cls.exact_match = classmethod(exact_match)  # type: ignore[attr-defined]
         cls.similar_to = classmethod(similar_to)  # type: ignore[attr-defined]
         cls._chem_search_config = {  # type: ignore[attr-defined]
             "table_name": table_name,
