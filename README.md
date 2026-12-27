@@ -47,7 +47,7 @@ The full usage tutorial is in [docs/tutorial.md](docs/tutorial.md). It covers:
 - substructure, generic-query, chirality, superstructure, exact and similarity search
 - SQL function and query chaining helpers
 - index validation/configuration changes and bulk import
-- Markush and V3000 query structure authoring, parsing, editing and validation
+- Markush and V3000 query structure authoring, parsing, editing, validation, RDKit enumeration/generalized matching and CXSMILES
 
 ## Notes
 

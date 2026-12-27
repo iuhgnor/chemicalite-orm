@@ -13,7 +13,7 @@ from dataclasses import dataclass, field, replace
 from typing import Any, Dict, FrozenSet, Iterable, List, Mapping, Optional, Sequence, Tuple, Union
 
 from rdkit import Chem
-from rdkit.Chem import rdDepictor
+from rdkit.Chem import rdDepictor, rdGeneralizedSubstruct, rdMolEnumerator
 
 __all__ = [
     "ConnectionTable",
@@ -22,6 +22,8 @@ __all__ = [
     "RGroupDefinition",
     "RGroupMember",
     "RLogic",
+    "SGroup",
+    "StereoCollection",
     "V3000Atom",
     "V3000Bond",
     "V3000Error",
@@ -162,13 +164,61 @@ class V3000Atom:
         return tuple(numbers[1 : 1 + count])
 
     @property
+    def attributes_dict(self) -> Dict[str, Optional[str]]:
+        return {key.upper(): value for key, value in self.attributes}
+
+    @property
+    def charge(self) -> int:
+        value = self.attribute("CHG")
+        try:
+            return int(value) if value is not None else 0
+        except ValueError:
+            return 0
+
+    @property
+    def isotope(self) -> int:
+        value = self.attribute("MASS")
+        try:
+            return int(value) if value is not None else 0
+        except ValueError:
+            return 0
+
+    @property
+    def generic_symbol(self) -> Optional[str]:
+        symbol = self.symbol.strip().strip('"').strip("'")
+        return symbol if symbol in _QUERY_SYMBOLS else None
+
+    @property
+    def atom_list(self) -> Tuple[str, ...]:
+        symbol = self.symbol.strip().strip('"').strip("'")
+        if symbol.upper().startswith("NOT "):
+            return ()
+        if not (symbol.startswith("[") and symbol.endswith("]")):
+            return ()
+        inner = symbol[1:-1].strip()
+        if not inner or any(char in inner for char in "!&;@#="):
+            return ()
+        return tuple(item.strip() for item in inner.split(",") if item.strip())
+
+    @property
+    def not_atom_list(self) -> Tuple[str, ...]:
+        symbol = self.symbol.strip().strip('"').strip("'")
+        match = re.match(r"^NOT\s*\[(.*)\]$", symbol, re.IGNORECASE)
+        if not match:
+            return ()
+        return tuple(
+            item.strip() for item in match.group(1).split(",") if item.strip()
+        )
+
+    @property
     def is_query_atom(self) -> bool:
-        if self.symbol.startswith("["):
+        symbol = self.symbol.strip().strip('"').strip("'")
+        if symbol.startswith("[") or symbol.upper().startswith("NOT ["):
             return True
-        if self.symbol in _QUERY_SYMBOLS:
+        if symbol in _QUERY_SYMBOLS:
             return True
         try:
-            return Chem.GetPeriodicTable().GetAtomicNumber(self.symbol) <= 0
+            return Chem.GetPeriodicTable().GetAtomicNumber(symbol) <= 0
         except Exception:
             return True
 
@@ -203,6 +253,32 @@ class V3000Bond:
     @property
     def is_position_variation(self) -> bool:
         return self.position_variation_endpoints is not None
+
+    @property
+    def attributes_dict(self) -> Dict[str, Optional[str]]:
+        return {key.upper(): value for key, value in self.attributes}
+
+    @property
+    def attach(self) -> Optional[str]:
+        return self.attribute("ATTACH")
+
+    @property
+    def topology(self) -> Optional[int]:
+        value = self.attribute("TOPO")
+        if value is None:
+            return None
+        try:
+            return int(value)
+        except ValueError:
+            return None
+
+    @property
+    def is_query_bond(self) -> bool:
+        return self.kind >= 5 or self.attribute("TOPO") is not None
+
+    @property
+    def is_any_bond(self) -> bool:
+        return self.kind == 8
 
     def with_attribute(self, key: str, value: Optional[str]) -> "V3000Bond":
         wanted = key.upper()
@@ -240,6 +316,39 @@ class LinkNode:
 
 
 @dataclass(frozen=True)
+class SGroup:
+    index: int
+    sgroup_type: str
+    atoms: Tuple[int, ...] = ()
+    attributes: Tuple[Tuple[str, Optional[str]], ...] = ()
+    extra_tokens: Tuple[str, ...] = ()
+    raw: str = ""
+
+    def attribute(self, name: str) -> Optional[str]:
+        wanted = name.upper()
+        for key, value in self.attributes:
+            if key.upper() == wanted:
+                return value
+        return None
+
+    @property
+    def query_type(self) -> Optional[str]:
+        return self.attribute("QUERYTYPE")
+
+    @property
+    def label(self) -> Optional[str]:
+        return self.attribute("LABEL")
+
+
+@dataclass(frozen=True)
+class StereoCollection:
+    kind: str
+    atoms: Tuple[int, ...] = ()
+    extra_tokens: Tuple[str, ...] = ()
+    raw: str = ""
+
+
+@dataclass(frozen=True)
 class ConnectionTable:
     atoms: Tuple[V3000Atom, ...] = ()
     bonds: Tuple[V3000Bond, ...] = ()
@@ -257,6 +366,16 @@ class ConnectionTable:
     @property
     def bond_by_id(self) -> Dict[int, V3000Bond]:
         return {bond.index: bond for bond in self.bonds}
+
+    @property
+    def sgroups(self) -> Tuple[SGroup, ...]:
+        return tuple(_parse_sgroup_line(line) for line in self.sgroup_lines)
+
+    @property
+    def collections(self) -> Tuple[StereoCollection, ...]:
+        return tuple(
+            _parse_collection_line(line) for line in self.collection_lines
+        )
 
 
 @dataclass(frozen=True)
@@ -520,6 +639,73 @@ def _parse_ctab(
     )
 
 
+def _parse_index_list(value: Optional[str]) -> Optional[Tuple[int, ...]]:
+    if value is None:
+        return None
+    match = re.match(r"^\(\s*(\d+)\s+(.*)\)\s*$", value.strip())
+    if not match:
+        return None
+    count = int(match.group(1))
+    numbers = tuple(int(item) for item in match.group(2).split())
+    if len(numbers) != count:
+        return None
+    return numbers
+
+
+def _parse_sgroup_line(line: str) -> SGroup:
+    tokens = _tokenize_v30(line.strip())
+    if len(tokens) < 2:
+        raise V3000ParseError(f"invalid SGROUP line: {line!r}")
+    try:
+        index = int(tokens[0])
+    except ValueError as exc:
+        raise V3000ParseError(f"invalid SGROUP line: {line!r}") from exc
+    attributes = []
+    extra_tokens = []
+    atoms = ()
+    for token in tokens[2:]:
+        if "=" in token:
+            key, value = token.split("=", 1)
+            attributes.append((key, value))
+            if key.upper() == "ATOMS":
+                parsed = _parse_index_list(value)
+                if parsed is not None:
+                    atoms = parsed
+        else:
+            extra_tokens.append(token)
+    return SGroup(
+        index=index,
+        sgroup_type=tokens[1],
+        atoms=atoms,
+        attributes=tuple(attributes),
+        extra_tokens=tuple(extra_tokens),
+        raw=line.strip(),
+    )
+
+
+def _parse_collection_line(line: str) -> StereoCollection:
+    tokens = _tokenize_v30(line.strip())
+    if not tokens:
+        raise V3000ParseError(f"invalid COLLECTION line: {line!r}")
+    atoms = ()
+    extra_tokens = []
+    for token in tokens[1:]:
+        if "=" in token:
+            key, value = token.split("=", 1)
+            if key.upper() == "ATOMS":
+                parsed = _parse_index_list(value)
+                if parsed is not None:
+                    atoms = parsed
+                    continue
+        extra_tokens.append(token)
+    return StereoCollection(
+        kind=tokens[0],
+        atoms=atoms,
+        extra_tokens=tuple(extra_tokens),
+        raw=line.strip(),
+    )
+
+
 def _parse_rlogic(content: str) -> RLogic:
     match = _RLOGIC_RE.match(content.strip())
     if not match:
@@ -602,6 +788,14 @@ class MarkushStructure:
     @property
     def link_nodes(self) -> Tuple[LinkNode, ...]:
         return self.table.link_nodes
+
+    @property
+    def sgroups(self) -> Tuple[SGroup, ...]:
+        return self.table.sgroups
+
+    @property
+    def collections(self) -> Tuple[StereoCollection, ...]:
+        return self.table.collections
 
     @property
     def rgroups(self) -> Dict[int, RGroupDefinition]:
@@ -732,6 +926,43 @@ class MarkushStructure:
             mol, rgroups=rgroups, name=name, logic=logic
         )
 
+    @classmethod
+    def from_cxsmiles(
+        cls,
+        text: str,
+        *,
+        rgroups: Optional[Mapping[Union[int, str], Any]] = None,
+        name: Optional[str] = None,
+        logic: Optional[Mapping[int, RLogic]] = None,
+    ) -> "MarkushStructure":
+        """Build a structure from an RDKit CXSMILES string."""
+        if not isinstance(text, str) or not text.strip():
+            raise ValueError("CXSMILES must be a non-empty string")
+        mol = Chem.MolFromSmiles(text)
+        if mol is None:
+            raise ValueError(f"invalid CXSMILES: {text!r}")
+        return cls.from_mol(
+            mol, rgroups=rgroups, name=name, logic=logic
+        )
+
+    def to_cxsmiles(self, *, strict: bool = True) -> str:
+        """Serialize the root structure as CXSMILES using RDKit.
+
+        RDKit 2024.09 cannot write position variation bonds to CXSMILES; in
+        strict mode this raises instead of returning a lossy string. RGROUP
+        definitions are always rejected.
+        """
+        if self.rgroup_definitions:
+            raise V3000GenerationError(
+                "RGROUP definitions cannot be represented in CXSMILES"
+            )
+        if strict and "position_variation" in self.features:
+            raise V3000GenerationError(
+                "RDKit CXSMILES writer cannot serialize position variation bonds"
+            )
+        mol = self.to_rdkit_mol(sanitize=False)
+        return Chem.MolToCXSmiles(mol)
+
     def to_v3000(
         self,
         *,
@@ -808,11 +1039,45 @@ class MarkushStructure:
                 for link in table.link_nodes:
                     if len(link.tokens) < 2:
                         errors.append(f"{prefix}: malformed LINKNODE record")
-            if table.sgroup_lines and table.sgroup_count != len(table.sgroup_lines):
-                warnings.append(
-                    f"{prefix}: SGROUP count is {table.sgroup_count}, "
-                    f"found {len(table.sgroup_lines)} lines"
-                )
+            if table.sgroup_lines:
+                try:
+                    sgroups = table.sgroups
+                except V3000ParseError as exc:
+                    errors.append(f"{prefix}: {exc}")
+                else:
+                    for sgroup in sgroups:
+                        if sgroup.index < 1:
+                            errors.append(
+                                f"{prefix}: SGROUP index must be positive"
+                            )
+                        missing = [
+                            item for item in sgroup.atoms if item not in atom_set
+                        ]
+                        if missing:
+                            errors.append(
+                                f"{prefix}: SGROUP {sgroup.index} references "
+                                f"missing atoms {missing}"
+                            )
+                if table.sgroup_count != len(table.sgroup_lines):
+                    warnings.append(
+                        f"{prefix}: SGROUP count is {table.sgroup_count}, "
+                        f"found {len(table.sgroup_lines)} lines"
+                    )
+            if table.collection_lines:
+                try:
+                    collections = table.collections
+                except V3000ParseError as exc:
+                    errors.append(f"{prefix}: {exc}")
+                else:
+                    for collection in collections:
+                        missing = [
+                            item for item in collection.atoms if item not in atom_set
+                        ]
+                        if missing:
+                            errors.append(
+                                f"{prefix}: COLLECTION {collection.kind} references "
+                                f"missing atoms {missing}"
+                            )
 
         validate_table(self.table, "root")
         seen_labels = set()
@@ -866,7 +1131,7 @@ class MarkushStructure:
             for atom in table.atoms:
                 if atom.is_query_atom:
                     features.add("query_atoms")
-                if atom.symbol.startswith("["):
+                if atom.symbol.startswith("[") or atom.not_atom_list:
                     features.add("atom_lists")
                 if atom.symbol == "R#" or atom.rgroup_labels:
                     features.add("r_groups")
@@ -879,7 +1144,7 @@ class MarkushStructure:
             for bond in table.bonds:
                 if bond.position_variation_endpoints is not None:
                     features.add("position_variation")
-                if bond.attribute("TOPO") is not None or bond.attribute("ENDPTS") is not None:
+                if bond.is_query_bond or bond.attribute("ENDPTS") is not None:
                     features.add("query_bonds")
             if table.link_nodes:
                 features.add("link_nodes")
@@ -896,6 +1161,142 @@ class MarkushStructure:
             if any(d.logic != RLogic() for d in self.rgroup_definitions):
                 features.add("r_logic")
         return frozenset(features)
+
+    def _root_molblock(self) -> str:
+        header = list(self.header)
+        if len(header) < 3:
+            header.extend([""] * (3 - len(header)))
+        lines = list(header)
+        lines.append(self.counts_line or _DEFAULT_COUNTS_LINE)
+        _render_ctab(self.table, lines)
+        for extra in self.extra_top_lines:
+            lines.append("M  V30 " + extra)
+        lines.append("M  END")
+        return "\n".join(lines) + "\n"
+
+    def to_rdkit_mol(
+        self,
+        *,
+        sanitize: bool = False,
+        remove_hs: bool = False,
+    ) -> Chem.Mol:
+        """Convert the root CTAB to an RDKit Mol.
+
+        RGROUP definition blocks are not passed to RDKit because RDKit's
+        molblock reader does not consume them; the root R# placeholders are
+        preserved.
+        """
+        mol = Chem.MolFromMolBlock(
+            self._root_molblock(),
+            sanitize=sanitize,
+            removeHs=remove_hs,
+        )
+        if mol is None:
+            raise V3000GenerationError("RDKit could not parse the V3000 structure")
+        return mol
+
+    def _require_no_rgroups(self, operation: str) -> None:
+        if self.rgroup_definitions:
+            raise V3000GenerationError(
+                f"{operation} does not support RGROUP definitions"
+            )
+
+    def to_mol_bundle(self):
+        """Return the RDKit MolBundle produced by rdMolEnumerator.Enumerate()."""
+        self._require_no_rgroups("rdMolEnumerator")
+        mol = self.to_rdkit_mol(sanitize=False)
+        try:
+            return rdMolEnumerator.Enumerate(mol)
+        except Exception as exc:
+            raise V3000GenerationError(
+                f"RDKit could not enumerate the structure: {exc}"
+            ) from exc
+
+    def enumerate(self) -> Tuple[Chem.Mol, ...]:
+        """Return the enumerated RDKit Mol objects as a tuple."""
+        return tuple(self.to_mol_bundle())
+
+    def to_extended_query(
+        self,
+        *,
+        do_enumeration: bool = True,
+        do_tautomers: bool = True,
+        adjust_query_properties: bool = False,
+        adjust_query_parameters=None,
+    ):
+        """Create an RDKit ExtendedQueryMol for generalized matching."""
+        self._require_no_rgroups("RDKit generalized substructure")
+        mol = self.to_rdkit_mol(sanitize=False)
+        try:
+            kwargs = {
+                "doEnumeration": bool(do_enumeration),
+                "doTautomers": bool(do_tautomers),
+                "adjustQueryProperties": bool(adjust_query_properties),
+            }
+            if adjust_query_parameters is not None:
+                kwargs["adjustQueryParameters"] = adjust_query_parameters
+            return rdGeneralizedSubstruct.CreateExtendedQueryMol(
+                mol, **kwargs
+            )
+        except Exception as exc:
+            raise V3000GenerationError(
+                f"RDKit could not create an extended query: {exc}"
+            ) from exc
+
+    @staticmethod
+    def _coerce_target_mol(target) -> Chem.Mol:
+        if isinstance(target, Chem.Mol):
+            return target
+        if isinstance(target, str):
+            mol = Chem.MolFromSmiles(target)
+            if mol is None:
+                raise ValueError(f"invalid SMILES: {target!r}")
+            return mol
+        raise TypeError("target must be an RDKit Mol or SMILES string")
+
+    def has_substruct_match(
+        self,
+        target,
+        *,
+        params=None,
+        **query_options,
+    ) -> bool:
+        """Check a target against this structure using RDKit generalized matching."""
+        if params is not None and not isinstance(params, Chem.SubstructMatchParameters):
+            raise TypeError("params must be a Chem.SubstructMatchParameters")
+        target_mol = self._coerce_target_mol(target)
+        extended = self.to_extended_query(**query_options)
+        if params is None:
+            return bool(
+                rdGeneralizedSubstruct.MolHasSubstructMatch(target_mol, extended)
+            )
+        return bool(
+            rdGeneralizedSubstruct.MolHasSubstructMatch(
+                target_mol, extended, params
+            )
+        )
+
+    def get_substruct_match(
+        self,
+        target,
+        *,
+        params=None,
+        **query_options,
+    ) -> Optional[Tuple[int, ...]]:
+        """Return the first RDKit generalized match atom tuple, if any."""
+        if params is not None and not isinstance(params, Chem.SubstructMatchParameters):
+            raise TypeError("params must be a Chem.SubstructMatchParameters")
+        target_mol = self._coerce_target_mol(target)
+        extended = self.to_extended_query(**query_options)
+        if params is None:
+            match = rdGeneralizedSubstruct.MolGetSubstructMatch(
+                target_mol, extended
+            )
+        else:
+            match = rdGeneralizedSubstruct.MolGetSubstructMatch(
+                target_mol, extended, params
+            )
+        return tuple(match) if match else None
 
     def with_rgroup(
         self,

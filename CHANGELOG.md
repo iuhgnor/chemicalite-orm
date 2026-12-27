@@ -8,6 +8,13 @@
 - Construction helpers: `MarkushStructure.from_v3000()`, `from_mol()`, `from_smiles()`, `RGroupMember.from_smiles()` / `from_mol()`, and immutable editing via `with_rgroup()`, `with_position_variation_bond()` and `with_link_node()`.
 - Validation helpers `MarkushStructure.validate()` and `validate_v3000()` reporting errors, warnings and feature detection (query atoms, atom lists, R-groups, position variation, link nodes, S-groups, enhanced stereo).
 
+### Added
+
+- Structured query accessors: `V3000Atom` atom-list/NOT-list/generic-symbol/charge/isotope properties, `V3000Bond` query-bond/topology/attach properties, and parsed `SGroup` / `StereoCollection` accessors.
+- RDKit advanced query integration: `MarkushStructure.to_rdkit_mol()`, `to_mol_bundle()`, `enumerate()`, `to_extended_query()`, `has_substruct_match()` and `get_substruct_match()` wrapping `rdMolEnumerator` and `rdGeneralizedSubstruct`.
+- `has_substructure()` now accepts RDKit `MolBundle` and `ExtendedQueryMol` queries (extended queries require `register_rdkit_functions()`).
+- `MarkushStructure.from_cxsmiles()` / `to_cxsmiles()` for RDKit-supported CXSMILES features, plus additional RDKit V3000 test fixtures and round-trip tests.
+
 ### Changed
 
 - Moved the README usage guide to `docs/tutorial.md`, added a Markush/V3000 authoring and validation tutorial, and removed `examples/demo.ipynb`.
