@@ -464,6 +464,9 @@ def enable_chem_search(
                 if match_params is None
                 else _serialize_match_params(match_params)
             )
+            query_pattern_bfp = _query_bfp(
+                Chem.PatternFingerprint(query_mol, fpSize=bits), bits
+            )
             query_expr = _bound_mol_expr(query_mol, "_chem_substructure_query")
 
             def candidate_ids():
@@ -471,7 +474,12 @@ def enable_chem_search(
                 criteria = [
                     str_index.c.fp.op("MATCH")(
                         func.rdtree_subset(
-                            func.mol_pattern_bfp(query_expr, bits)
+                            bindparam(
+                                "_chem_pattern_bfp",
+                                value=query_pattern_bfp,
+                                type_=LargeBinary,
+                                unique=True,
+                            )
                         )
                     )
                 ]
@@ -707,6 +715,40 @@ def enable_chem_search(
             )
 
         cls.rebuild_index = rebuild_index  # type: ignore[attr-defined]
+
+        def bulk_insert(cls_, connection, rows) -> int:
+            """Insert row mappings in bulk and rebuild the indexes once.
+
+            ``rows`` is an iterable of dictionaries accepted by
+            ``cls.__table__.insert()``; molecule values may be SMILES strings
+            or RDKit ``Mol`` objects. Triggers are dropped during the insert,
+            then both index tables are rebuilt and triggers recreated. The
+            operation runs inside a transaction or savepoint, so a failed load
+            leaves previous rows and indexes intact.
+            """
+            records = list(rows)
+            if not records:
+                return 0
+            transaction = (
+                connection.begin_nested()
+                if connection.in_transaction()
+                else connection.begin()
+            )
+            with transaction:
+                _drop_triggers(connection, table_name)
+                connection.execute(cls.__table__.insert(), records)
+                rebuild_index_tables(
+                    connection,
+                    table_name=table_name,
+                    mol_col=mol_col,
+                    id_col=id_col,
+                    bits=bits,
+                    radius=radius,
+                    fp_type=fp_type,
+                )
+            return len(records)
+
+        cls.bulk_insert = classmethod(bulk_insert)  # type: ignore[attr-defined]
 
         def validate_index(cls_, connection) -> list[str]:
             """Return mismatches between the model config and live indexes."""

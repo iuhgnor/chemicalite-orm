@@ -272,6 +272,23 @@ def test_query_fingerprint_matches_chemicalite(session, smiles, bits, radius):
     assert _query_bfp(fp, bits) == bytes(expected)
 
 
+@pytest.mark.parametrize(
+    ("smiles", "bits"),
+    [
+        ("CCO", 2048),
+        ("c1ccccc1", 128),
+        ("CC(=O)Oc1ccccc1C(=O)O", 256),
+    ],
+)
+def test_pattern_query_fingerprint_matches_chemicalite(session, smiles, bits):
+    fp = Chem.PatternFingerprint(Chem.MolFromSmiles(smiles), fpSize=bits)
+    expected = session.execute(
+        text("SELECT mol_pattern_bfp(mol_from_smiles(:s), :b)"),
+        {"s": smiles, "b": bits},
+    ).scalar_one()
+    assert _query_bfp(fp, bits) == bytes(expected)
+
+
 def test_zero_threshold_includes_zero_similarity_rows(session):
     rows = session.scalars(
         Compound.similar_to("CCO", 0.0).order_by(Compound.id)

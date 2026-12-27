@@ -154,7 +154,7 @@ matches = session.scalars(
 - `adjust=None` (the default) preserves the previous, unadjusted matching behavior; `adjust=False` is equivalent.
 - `adjust=True` applies RDKit's default `AdjustQueryParameters()`.
 - `adjust=Chem.AdjustQueryParameters(...)` applies the configured options, including generic atoms/bonds, degree constraints, and ring constraints. See the [RDKit `AdjustQueryProperties` documentation](https://www.rdkit.org/docs/source/rdkit.Chem.rdmolops.html#rdkit.Chem.rdmolops.AdjustQueryProperties).
-- The caller's RDKit molecule is not modified. The query is adjusted and serialized once in Python, then sent to SQLite as a single binary bound parameter reused by the index prefilter and the exact `mol_is_substruct` check.
+- The caller's RDKit molecule is not modified. The query is adjusted and serialized once in Python; its pattern fingerprint is also computed once in Python and sent to SQLite as a bound parameter alongside the binary query used by the exact check.
 
 #### Chirality and RDKit match parameters
 
@@ -308,6 +308,29 @@ with engine.begin() as conn:
 ```
 
 `ensure_index()` raises `ValueError` if the model's source table does not exist yet.
+
+### Bulk import
+
+`Compound.bulk_insert(connection, rows)` loads an iterable of row mappings while maintaining both chemical indexes in one pass:
+
+```python
+with engine.begin() as conn:
+    inserted = Compound.bulk_insert(
+        conn,
+        [
+            {"molecule": "CCO"},
+            {"molecule": Chem.MolFromSmiles("c1ccccc1")},
+        ],
+    )
+```
+
+It drops the maintenance triggers for the insert, then rebuilds both rdtree indexes and recreates the triggers inside a transaction or savepoint. If a row fails (for example an invalid SMILES), previous rows and indexes remain intact. Empty input returns `0`. Rows may contain any model columns accepted by `table.insert()`, and molecule values may be SMILES strings or RDKit `Mol` objects.
+
+A reproducible comparison is available in `benchmarks/benchmark_bulk_import.py`:
+
+```bash
+pixi run -e test python benchmarks/benchmark_bulk_import.py --count 2000 --repeat 3
+```
 
 ## Notes
 

@@ -83,3 +83,18 @@ Substructure and unranked similarity remain flat within measurement variation. A
 ## Threshold-zero cost
 
 `similar_to()` at threshold `0.0` must include zero-similarity molecules, which `rdtree_tanimoto` omits. That path therefore scans all similarity fingerprints instead of using the index prefilter. On the same 5,000-row in-memory database, a warm `CCO` query ordered by id returned 3 rows at threshold `0.2` in a median 0.76 ms, versus all 5,000 rows at threshold `0.0` in 275.64 ms (7 runs each). This is the expected cost of exact zero-threshold semantics, not a speedup comparison; prefer a positive threshold when index acceleration matters.
+
+## Bulk import
+
+```bash
+pixi run -e test python benchmarks/benchmark_bulk_import.py --count 2000 --repeat 3
+```
+
+Environment: WSL2 x86_64, Python 3.12.16, SQLAlchemy 2.1.10, RDKit 2024.09.6 and ChemicaLite 2024.05.1. The dataset cycles the bundled `SMILES_SAMPLE` to 2,000 rows. Each run creates a fresh in-memory database, excluding table creation and including rdtree index maintenance; three alternating runs are reported as medians. Both paths assert that the source table and both index tables contain 2,000 rows.
+
+| Loading path | Median ms | Speedup |
+|---|---:|---:|
+| `Session.add_all` with maintenance triggers | 1032.6 | 1.00× |
+| `Compound.bulk_insert` dropping triggers and rebuilding once | 930.4 | 1.11× |
+
+`bulk_insert()` is primarily a transactional convenience API; the speedup comes from avoiding per-row trigger execution and running the rebuild as executemany batches. The gain is modest at this scale and will depend on row count and fingerprint cost.
