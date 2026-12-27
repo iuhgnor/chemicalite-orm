@@ -1,5 +1,24 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- Configurable similarity fingerprints (`fp_type`: `morgan`, `feat_morgan`, `layered`, `atom_pairs`, `topological_torsion`, `maccs`) and metrics (`metric`: `tanimoto`, `dice`).
+- `similar_to(...).with_similarity_score()` to select exact similarity scores alongside model rows.
+- Additional condition chaining helpers: `join`, `outerjoin`, `group_by`, `having`, `distinct`, `filter_by`, `with_only_columns`, `with_entities`, `count`.
+- `has_superstructure()` and `exact_match()` query helpers.
+- `validate_index()` and `ensure_index()` model helpers for detecting and migrating index/trigger configuration changes.
+- `has_substructure(..., match_params=...)` with `register_rdkit_functions()` for RDKit `SubstructMatchParameters` such as chirality.
+- Table-valued helpers `mol_prop_list()` and `mol_replace_substructs()`, plus docstrings and return type docs for scalar wrappers.
+- `bulk_insert()` model helper for batch loading with transactional index rebuilds.
+- File-backed SQLite integration tests and a GitHub Actions test workflow.
+
+### Changed
+
+- Substructure queries compute the pattern fingerprint once in Python and bind it as a parameter.
+- `README.md` documents the new search options, chaining helpers, index migration helpers, table-valued functions and bulk import.
+
 ## 0.3.0 — 2026-12-19
 
 ### Added
