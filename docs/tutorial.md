@@ -497,6 +497,56 @@ assert "position_variation" in pv.features
 
 RDKit 2024.09 can read position variation from CXSMILES but cannot write it back; `to_cxsmiles()` raises `V3000GenerationError` for position variation in strict mode, and `to_cxsmiles(strict=False)` returns RDKit's lossy output. RGROUP definitions are always rejected by `to_cxsmiles()`.
 
+### R-group expansion and basic matching
+
+Simple R-group structures can be expanded into concrete molecules and matched directly:
+
+~~~python
+from chemicalite_orm import MarkushStructure, RLogic
+
+structure = MarkushStructure.from_smiles(
+    "[*:1]c1ccccc1",
+    rgroups={1: ["*C", "*O"]},
+)
+molecules = structure.expand_rgroups()
+# [Cc1ccccc1, Oc1ccccc1]
+
+with_h = structure.expand_rgroups(include_rest_h=True)
+# also includes c1ccccc1
+
+print(structure.has_substruct_match("Cc1ccccc1"))   # True
+print(structure.has_substruct_match("c1ccccc1"))    # False
+print(structure.has_substruct_match("c1ccccc1", include_rest_h=True))  # True
+print(structure.get_substruct_match("Cc1ccccc1"))
+~~~
+
+R-group expansion is bounded by `max_structures` (default 1000) and uses each R-group's `RLogic.rest_h` when `include_rest_h` is not specified. It supports single-attachment-point R-group members and simple membership/rest-H rules. Nested R-groups, complex RLOGIC/occurrence rules, multi-attachment members, and root/member SGROUP, COLLECTION or LINKNODE records are rejected with `V3000GenerationError`.
+
+### SGroup and stereo collection editing
+
+Parsed SGroup and COLLECTION objects can be edited immutably:
+
+~~~python
+from chemicalite_orm import MarkushStructure, SGroup, StereoCollection
+
+structure = MarkushStructure.from_smiles("CCO")
+structure = structure.with_sgroup(
+    SGroup(
+        index=1,
+        sgroup_type="DAT",
+        atoms=(1,),
+        attributes=(("QUERYTYPE", "SMARTSQ"), ("QUERYOP", "=")),
+    )
+)
+structure = structure.with_collection(
+    StereoCollection(kind="MDLV30/STEABS", atoms=(1,))
+)
+structure = structure.without_sgroup(1)
+structure = structure.without_collection("MDLV30/STEABS")
+~~~
+
+`with_sgroup()` / `without_sgroup()` and `with_collection()` / `without_collection()` return new structures and validate atom references. V3000 output wraps lines longer than 80 characters with standard `-` continuation lines and round-trips through `from_v3000()`.
+
 ### Round-trip and compatibility notes
 
 Supported V3000 content includes query atoms and atom lists, `R#`/`RGROUPS`, RGROUP blocks with `RLOGIC` and member CTABs, position variation `ENDPTS=(...) ATTACH=...`, `LINKNODE` records, and preserved SGROUP/COLLECTION blocks. Unknown CTAB lines raise `V3000ParseError` in strict mode and are preserved in non-strict mode.

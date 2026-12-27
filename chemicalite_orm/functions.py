@@ -123,6 +123,9 @@ _FUNCTIONS = [
     # rdtree match objects
     ("rdtree_subset", BLOB, None),
     ("rdtree_tanimoto", BLOB, None),
+    # File writers
+    ("sdf_writer", Integer, None),
+    ("smi_writer", Integer, None),
 ]
 
 

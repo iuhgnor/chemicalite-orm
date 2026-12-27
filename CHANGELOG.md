@@ -1,5 +1,18 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- Bounded single-attachment R-group expansion via `MarkushStructure.expand_rgroups()` and `MarkushStructure.has_substruct_match()` / `get_substruct_match()` support for simple R-group structures, including rest-H.
+- Immutable SGroup and stereo COLLECTION editing via `with_sgroup()` / `without_sgroup()` and `with_collection()` / `without_collection()`, with `SGroup.to_v3000_line()` and `StereoCollection.to_v3000_line()`.
+- `sdf_writer` and `smi_writer` scalar function wrappers.
+- V3000 output now wraps lines longer than 80 characters using continuation lines.
+
+### Changed
+
+- `MarkushStructure.has_substruct_match()` now performs bounded R-group expansion for structures with R-group definitions instead of rejecting them; RDKit enumerator/generalized-query/CXSMILES limitations for RGROUP structures remain.
+
 ## 0.5.0 — 2026-12-27
 
 ### Added

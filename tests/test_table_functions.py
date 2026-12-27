@@ -7,6 +7,8 @@ from chemicalite_orm.functions import (
     mol_prop_list,
     mol_replace_substructs,
     mol_to_smiles,
+    sdf_writer,
+    smi_writer,
 )
 
 
@@ -70,6 +72,23 @@ def test_mol_replace_substructs_returns_typed_mol_column():
             Chem.MolToSmiles(product)
             for product in session.scalars(select(direct.c.result))
         ) == ["CNO", "NCO"]
+    engine.dispose()
+
+
+def test_file_writer_function_wrappers(tmp_path):
+    engine = make_engine()
+    with Session(engine) as session:
+        smi_path = tmp_path / "out.smi"
+        sdf_path = tmp_path / "out.sdf"
+        assert session.scalar(
+            select(smi_writer(mol_from_smiles("CCO"), str(smi_path)))
+        ) == 1
+        assert session.scalar(
+            select(sdf_writer(mol_from_smiles("CCO"), str(sdf_path)))
+        ) == 1
+        assert smi_path.exists() and smi_path.read_text().strip()
+        assert sdf_path.exists() and sdf_path.read_text().strip()
+        assert "CCO" in smi_path.read_text()
     engine.dispose()
 
 

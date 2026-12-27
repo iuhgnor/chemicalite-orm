@@ -8,6 +8,7 @@ definitions, while the original input text is preserved separately.
 
 from __future__ import annotations
 
+import itertools
 import re
 from dataclasses import dataclass, field, replace
 from typing import Any, Dict, FrozenSet, Iterable, List, Mapping, Optional, Sequence, Tuple, Union
@@ -339,6 +340,35 @@ class SGroup:
     def label(self) -> Optional[str]:
         return self.attribute("LABEL")
 
+    def with_attribute(self, key: str, value: Optional[str]) -> "SGroup":
+        wanted = key.upper()
+        attributes = [
+            (k, v) for k, v in self.attributes if k.upper() != wanted
+        ]
+        attributes.append((key, value))
+        return replace(self, attributes=tuple(attributes), raw="")
+
+    def to_v3000_line(self) -> str:
+        if self.raw:
+            return self.raw
+        parts = [str(self.index), self.sgroup_type]
+        parts.extend(self.extra_tokens)
+        attributes = list(self.attributes)
+        if self.atoms and not any(
+            key.upper() == "ATOMS" for key, _ in attributes
+        ):
+            attributes.insert(
+                0,
+                (
+                    "ATOMS",
+                    f"({len(self.atoms)} "
+                    + " ".join(str(item) for item in self.atoms)
+                    + ")",
+                ),
+            )
+        parts.extend(_format_attributes(attributes))
+        return " ".join(parts)
+
 
 @dataclass(frozen=True)
 class StereoCollection:
@@ -346,6 +376,19 @@ class StereoCollection:
     atoms: Tuple[int, ...] = ()
     extra_tokens: Tuple[str, ...] = ()
     raw: str = ""
+
+    def to_v3000_line(self) -> str:
+        if self.raw:
+            return self.raw
+        parts = [self.kind]
+        if self.atoms:
+            parts.append(
+                f"ATOMS=({len(self.atoms)} "
+                + " ".join(str(item) for item in self.atoms)
+                + ")"
+            )
+        parts.extend(self.extra_tokens)
+        return " ".join(parts)
 
 
 @dataclass(frozen=True)
@@ -997,7 +1040,7 @@ class MarkushStructure:
         for extra in self.extra_top_lines:
             lines.append("M  V30 " + extra)
         lines.append("M  END")
-        return "\n".join(lines) + "\n"
+        return "\n".join(_wrap_v30_lines(lines)) + "\n"
 
     def validate(self) -> ValidationReport:
         errors = []
@@ -1172,7 +1215,7 @@ class MarkushStructure:
         for extra in self.extra_top_lines:
             lines.append("M  V30 " + extra)
         lines.append("M  END")
-        return "\n".join(lines) + "\n"
+        return "\n".join(_wrap_v30_lines(lines)) + "\n"
 
     def to_rdkit_mol(
         self,
@@ -1254,17 +1297,265 @@ class MarkushStructure:
             return mol
         raise TypeError("target must be an RDKit Mol or SMILES string")
 
+    def expand_rgroups(
+        self,
+        *,
+        include_rest_h: Optional[bool] = None,
+        max_structures: int = 1000,
+    ) -> Tuple[Chem.Mol, ...]:
+        """Expand R-group definitions into concrete RDKit molecules.
+
+        This is a bounded, single-attachment-point Markush expansion: simple
+        R-group membership and rest-H are supported. Nested R-groups, complex
+        RLOGIC/occurrence rules, SGROUP/COLLECTION blocks and LINKNODE records
+        in the scaffold are rejected.
+        """
+        if not self.rgroup_definitions:
+            raise ValueError("structure has no R-group definitions")
+        if max_structures < 1:
+            raise ValueError("max_structures must be positive")
+        if self.table.sgroup_lines or self.table.collection_lines:
+            raise V3000GenerationError(
+                "R-group expansion does not support root SGROUP/COLLECTION blocks"
+            )
+        if self.table.link_nodes:
+            raise V3000GenerationError(
+                "R-group expansion does not support root LINKNODE records"
+            )
+        definitions = self.rgroups
+        r_atoms_by_label = {}
+        for atom in self.table.atoms:
+            labels = atom.rgroup_labels
+            symbol = atom.symbol.strip().strip('"').strip("'").upper()
+            if symbol not in ("R#", "R") and not labels:
+                continue
+            if len(labels) != 1:
+                raise V3000GenerationError(
+                    f"root R atom {atom.index} must have exactly one RGROUPS label"
+                )
+            r_atoms_by_label.setdefault(labels[0], []).append(atom.index)
+        if not r_atoms_by_label:
+            raise V3000GenerationError("root structure has no R# atoms")
+        unknown = sorted(set(r_atoms_by_label) - set(definitions))
+        if unknown:
+            raise V3000GenerationError(
+                f"missing R-group definitions for labels {unknown}"
+            )
+        unused = sorted(set(definitions) - set(r_atoms_by_label))
+        if unused:
+            raise V3000GenerationError(
+                f"R-group definitions are not referenced in the root: {unused}"
+            )
+        for definition in self.rgroup_definitions:
+            if definition.logic.if_then != 0 or definition.logic.occurrence not in ("", "1"):
+                raise V3000GenerationError(
+                    f"RLOGIC for R-group {definition.label} is not supported by expansion"
+                )
+            if not definition.members:
+                raise V3000GenerationError(
+                    f"R-group {definition.label} has no members"
+                )
+            for member in definition.members:
+                if not member.atoms:
+                    raise V3000GenerationError(
+                        f"R-group {definition.label} has an empty member"
+                    )
+                if (
+                    member.table.link_nodes
+                    or member.table.sgroup_lines
+                    or member.table.collection_lines
+                ):
+                    raise V3000GenerationError(
+                        "R-group members with SGROUP/COLLECTION/LINKNODE "
+                        "are not supported by expansion"
+                    )
+                for atom in member.atoms:
+                    symbol = atom.symbol.strip().strip('"').strip("'").upper()
+                    if symbol in ("R#", "R") or atom.rgroup_labels:
+                        raise V3000GenerationError(
+                            "nested R-groups are not supported by expansion"
+                        )
+                if len(member.attachment_points) != 1:
+                    raise V3000GenerationError(
+                        "R-group members must have exactly one ATTCHPT point"
+                    )
+        labels = sorted(r_atoms_by_label)
+        choices_per_label = []
+        for label in labels:
+            definition = definitions[label]
+            use_rest_h = (
+                definition.logic.rest_h
+                if include_rest_h is None
+                else bool(include_rest_h)
+            )
+            choices = list(definition.members)
+            if use_rest_h:
+                choices.append(None)
+            choices_per_label.append(choices)
+        total = 1
+        for choices in choices_per_label:
+            total *= len(choices)
+        if total > max_structures:
+            raise V3000GenerationError(
+                f"R-group expansion would produce {total} structures, "
+                f"exceeding max_structures={max_structures}"
+            )
+        results = []
+        for combination in itertools.product(*choices_per_label):
+            choice_by_label = dict(zip(labels, combination))
+            table = self._expand_rgroup_combination(
+                r_atoms_by_label, choice_by_label
+            )
+            expanded = MarkushStructure(
+                header=self.header,
+                table=table,
+                counts_line=self.counts_line,
+            )
+            try:
+                mol = expanded.to_rdkit_mol(sanitize=True)
+            except V3000GenerationError:
+                mol = expanded.to_rdkit_mol(sanitize=False)
+            results.append(mol)
+        return tuple(results)
+
+    def _expand_rgroup_combination(
+        self,
+        r_atoms_by_label: Mapping[int, Sequence[int]],
+        choice_by_label: Mapping[int, Optional[RGroupMember]],
+    ) -> ConnectionTable:
+        removed = {
+            atom_id
+            for indices in r_atoms_by_label.values()
+            for atom_id in indices
+        }
+        new_atoms = []
+        atom_map = {}
+        for atom in self.table.atoms:
+            if atom.index in removed:
+                continue
+            new_index = len(new_atoms) + 1
+            atom_map[atom.index] = new_index
+            new_atoms.append(replace(atom, index=new_index))
+        new_bonds: List[V3000Bond] = []
+
+        def add_bond(begin, end, kind, attributes=()):
+            new_bonds.append(
+                V3000Bond(
+                    index=len(new_bonds) + 1,
+                    kind=kind,
+                    begin=begin,
+                    end=end,
+                    attributes=tuple(attributes),
+                )
+            )
+
+        for bond in self.table.bonds:
+            if bond.begin in removed or bond.end in removed:
+                continue
+            add_bond(
+                atom_map[bond.begin],
+                atom_map[bond.end],
+                bond.kind,
+                bond.attributes,
+            )
+        for label, indices in r_atoms_by_label.items():
+            choice = choice_by_label[label]
+            for r_index in indices:
+                r_bonds = [
+                    bond
+                    for bond in self.table.bonds
+                    if bond.begin == r_index or bond.end == r_index
+                ]
+                if len(r_bonds) != 1:
+                    raise V3000GenerationError(
+                        f"R atom {r_index} must have exactly one bond"
+                    )
+                root_bond = r_bonds[0]
+                neighbor_old = (
+                    root_bond.end
+                    if root_bond.begin == r_index
+                    else root_bond.begin
+                )
+                if neighbor_old in removed:
+                    raise V3000GenerationError(
+                        "R atoms cannot be directly bonded to each other"
+                    )
+                root_neighbor = atom_map.get(neighbor_old)
+                if root_neighbor is None:
+                    raise V3000GenerationError(
+                        f"could not map neighbor atom {neighbor_old}"
+                    )
+                if choice is None:
+                    continue
+                attachment = choice.attachment_points[0]
+                member_map = {}
+                for atom in choice.atoms:
+                    new_index = len(new_atoms) + 1
+                    member_map[atom.index] = new_index
+                    attributes = tuple(
+                        (key, value)
+                        for key, value in atom.attributes
+                        if key.upper() != "ATTCHPT"
+                    )
+                    new_atoms.append(
+                        replace(atom, index=new_index, attributes=attributes)
+                    )
+                for bond in choice.bonds:
+                    add_bond(
+                        member_map[bond.begin],
+                        member_map[bond.end],
+                        bond.kind,
+                        bond.attributes,
+                    )
+                add_bond(
+                    root_neighbor,
+                    member_map[attachment.index],
+                    root_bond.kind,
+                )
+        return ConnectionTable(
+            atoms=tuple(new_atoms),
+            bonds=tuple(new_bonds),
+            link_nodes=(),
+            sgroup_lines=(),
+            collection_lines=(),
+            extra_lines=(),
+            sgroup_count=0,
+            counts_tail=(0, 0),
+        )
+
     def has_substruct_match(
         self,
         target,
         *,
         params=None,
+        include_rest_h: Optional[bool] = None,
+        max_structures: int = 1000,
         **query_options,
     ) -> bool:
-        """Check a target against this structure using RDKit generalized matching."""
+        """Check a target against this structure.
+
+        Structures without R-group definitions use RDKit generalized
+        substructure matching. Structures with simple R-group definitions are
+        expanded with :meth:`expand_rgroups` and matched as concrete queries.
+        """
         if params is not None and not isinstance(params, Chem.SubstructMatchParameters):
             raise TypeError("params must be a Chem.SubstructMatchParameters")
         target_mol = self._coerce_target_mol(target)
+        if self.rgroup_definitions:
+            if query_options:
+                raise ValueError(
+                    "query options are not supported for R-group expansion"
+                )
+            for query in self.expand_rgroups(
+                include_rest_h=include_rest_h,
+                max_structures=max_structures,
+            ):
+                if params is None:
+                    if target_mol.HasSubstructMatch(query):
+                        return True
+                elif target_mol.HasSubstructMatch(query, params):
+                    return True
+            return False
         extended = self.to_extended_query(**query_options)
         if params is None:
             return bool(
@@ -1281,12 +1572,30 @@ class MarkushStructure:
         target,
         *,
         params=None,
+        include_rest_h: Optional[bool] = None,
+        max_structures: int = 1000,
         **query_options,
     ) -> Optional[Tuple[int, ...]]:
-        """Return the first RDKit generalized match atom tuple, if any."""
+        """Return the first substructure match atom tuple, if any."""
         if params is not None and not isinstance(params, Chem.SubstructMatchParameters):
             raise TypeError("params must be a Chem.SubstructMatchParameters")
         target_mol = self._coerce_target_mol(target)
+        if self.rgroup_definitions:
+            if query_options:
+                raise ValueError(
+                    "query options are not supported for R-group expansion"
+                )
+            for query in self.expand_rgroups(
+                include_rest_h=include_rest_h,
+                max_structures=max_structures,
+            ):
+                if params is None:
+                    match = target_mol.GetSubstructMatch(query)
+                else:
+                    match = target_mol.GetSubstructMatch(query, params)
+                if match:
+                    return tuple(match)
+            return None
         extended = self.to_extended_query(**query_options)
         if params is None:
             match = rdGeneralizedSubstruct.MolGetSubstructMatch(
@@ -1387,6 +1696,72 @@ class MarkushStructure:
             raise V3000ValidationError("; ".join(report.errors))
         return structure
 
+    def with_sgroup(self, sgroup: SGroup) -> "MarkushStructure":
+        if not isinstance(sgroup, SGroup):
+            raise TypeError("sgroup must be an SGroup instance")
+        groups = {group.index: group for group in self.sgroups}
+        groups[sgroup.index] = sgroup
+        lines = tuple(
+            groups[index].to_v3000_line() for index in sorted(groups)
+        )
+        table = replace(
+            self.table,
+            sgroup_lines=lines,
+            sgroup_count=len(lines),
+        )
+        structure = replace(self, table=table, original_v3000="")
+        report = structure.validate()
+        if report.errors:
+            raise V3000ValidationError("; ".join(report.errors))
+        return structure
+
+    def without_sgroup(self, index: int) -> "MarkushStructure":
+        groups = {group.index: group for group in self.sgroups}
+        if index not in groups:
+            raise ValueError(f"SGroup {index} does not exist")
+        del groups[index]
+        lines = tuple(
+            groups[item].to_v3000_line() for item in sorted(groups)
+        )
+        table = replace(
+            self.table,
+            sgroup_lines=lines,
+            sgroup_count=len(lines),
+        )
+        return replace(self, table=table, original_v3000="")
+
+    def with_collection(
+        self, collection: StereoCollection
+    ) -> "MarkushStructure":
+        if not isinstance(collection, StereoCollection):
+            raise TypeError("collection must be a StereoCollection instance")
+        collections = {
+            item.kind: item for item in self.collections
+        }
+        collections[collection.kind] = collection
+        lines = tuple(
+            collections[kind].to_v3000_line()
+            for kind in sorted(collections)
+        )
+        table = replace(self.table, collection_lines=lines)
+        structure = replace(self, table=table, original_v3000="")
+        report = structure.validate()
+        if report.errors:
+            raise V3000ValidationError("; ".join(report.errors))
+        return structure
+
+    def without_collection(self, kind: str) -> "MarkushStructure":
+        collections = {item.kind: item for item in self.collections}
+        if kind not in collections:
+            raise ValueError(f"COLLECTION {kind!r} does not exist")
+        del collections[kind]
+        lines = tuple(
+            collections[item].to_v3000_line()
+            for item in sorted(collections)
+        )
+        table = replace(self.table, collection_lines=lines)
+        return replace(self, table=table, original_v3000="")
+
 
 def _normalize_rgroup_definition(
     label: int,
@@ -1440,6 +1815,23 @@ def _table_from_rdkit_mol(mol: Chem.Mol) -> ConnectionTable:
         molblock = Chem.MolToMolBlock(work, forceV3000=True, kekulize=False)
     parsed = MarkushStructure.from_v3000(molblock, strict=False)
     return parsed.table
+
+
+def _wrap_v30_lines(lines: Sequence[str]) -> List[str]:
+    wrapped = []
+    for line in lines:
+        if not line.startswith("M  V30 ") or len(line) <= 80:
+            wrapped.append(line)
+            continue
+        body = line[len("M  V30 ") :]
+        while len("M  V30 " + body) > 80:
+            split = body.rfind(" ", 0, 72)
+            if split <= 0:
+                split = 71
+            wrapped.append("M  V30 " + body[: split + 1] + "-")
+            body = body[split + 1 :]
+        wrapped.append("M  V30 " + body)
+    return wrapped
 
 
 def _render_ctab(table: ConnectionTable, lines: List[str]) -> None:
