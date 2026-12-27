@@ -15,7 +15,7 @@ pip install chemicalite-orm
 
 `mamba` or `micromamba` can replace `conda`. The RDKit and ChemicaLite versions above are the verified combination; choose another Python build by changing `python=` to a supported version from 3.9 to 3.13. Installing these native dependencies from conda-forge before the pip step keeps pip from selecting an incompatible RDKit build.
 
-The current PyPI release is 0.2.0. The 0.3.0 generic-substructure API documented below is on `main`; use the development environment below to install it from source until 0.3.0 is published.
+The current PyPI release is 0.2.0. The 0.4.0 API documented below is on `main`; use the development environment below to install it from source until 0.4.0 is published.
 
 ### Development environment
 
