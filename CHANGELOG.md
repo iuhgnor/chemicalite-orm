@@ -8,6 +8,7 @@
 - Immutable SGroup and stereo COLLECTION editing via `with_sgroup()` / `without_sgroup()` and `with_collection()` / `without_collection()`, with `SGroup.to_v3000_line()` and `StereoCollection.to_v3000_line()`.
 - `sdf_writer` and `smi_writer` scalar function wrappers.
 - V3000 output now wraps lines longer than 80 characters using continuation lines.
+- V2000 query molfile import/export via `MarkushStructure.from_v2000()` and `to_v2000()`, with strict rejection of V3000-only features.
 
 ### Changed
 

@@ -970,6 +970,58 @@ class MarkushStructure:
         )
 
     @classmethod
+    def from_v2000(
+        cls,
+        text: str,
+        *,
+        rgroups: Optional[Mapping[Union[int, str], Any]] = None,
+        name: Optional[str] = None,
+        logic: Optional[Mapping[int, RLogic]] = None,
+    ) -> "MarkushStructure":
+        """Build a structure from a V2000 query molfile using RDKit."""
+        if not isinstance(text, str) or not text.strip():
+            raise ValueError("V2000 molblock must be a non-empty string")
+        mol = Chem.MolFromMolBlock(text, sanitize=False)
+        if mol is None:
+            raise V3000ParseError("RDKit could not parse the V2000 molblock")
+        return cls.from_mol(
+            mol, rgroups=rgroups, name=name, logic=logic
+        )
+
+    def to_v2000(self, *, strict: bool = True) -> str:
+        """Export as V2000 molfile where representable."""
+        unsupported = []
+        if self.rgroup_definitions:
+            unsupported.append("RGROUP definitions")
+        if self.link_nodes:
+            unsupported.append("LINKNODE")
+        if "position_variation" in self.features:
+            unsupported.append("position variation")
+        if self.table.collection_lines:
+            unsupported.append("enhanced stereo COLLECTION")
+        if self.table.sgroup_lines:
+            unsupported.append("SGROUP")
+        if strict and unsupported:
+            raise V3000GenerationError(
+                "V2000 does not support " + ", ".join(unsupported)
+            )
+        mol = self.to_rdkit_mol(sanitize=False)
+        if self.name:
+            mol.SetProp("_Name", self.name)
+        try:
+            text = Chem.MolToMolBlock(mol, forceV3000=False)
+        except Exception as exc:
+            raise V3000GenerationError(
+                f"RDKit could not write V2000: {exc}"
+            ) from exc
+        lines = text.splitlines()
+        if len(lines) > 3 and "V3000" in lines[3].upper():
+            raise V3000GenerationError(
+                "RDKit fell back to V3000 for this structure"
+            )
+        return text
+
+    @classmethod
     def from_cxsmiles(
         cls,
         text: str,

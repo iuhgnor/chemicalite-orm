@@ -547,6 +547,20 @@ structure = structure.without_collection("MDLV30/STEABS")
 
 `with_sgroup()` / `without_sgroup()` and `with_collection()` / `without_collection()` return new structures and validate atom references. V3000 output wraps lines longer than 80 characters with standard `-` continuation lines and round-trips through `from_v3000()`.
 
+### V2000 query molfile
+
+V2000 query molfiles can be imported through RDKit and exported when representable:
+
+~~~python
+from chemicalite_orm import MarkushStructure
+
+structure = MarkushStructure.from_v2000(v2000_text)
+print(structure.features)
+v2000_text = structure.to_v2000()
+~~~
+
+`from_v2000()` supports RDKit-readable query features such as query atoms, atom lists, NOT lists and query bond types. `to_v2000()` writes V2000 for basic/query structures; RGROUP definitions, LINKNODE, position variation, SGROUP and enhanced stereo COLLECTION blocks are rejected in strict mode. Use `strict=False` only when a lossy V2000 export is acceptable.
+
 ### Round-trip and compatibility notes
 
 Supported V3000 content includes query atoms and atom lists, `R#`/`RGROUPS`, RGROUP blocks with `RLOGIC` and member CTABs, position variation `ENDPTS=(...) ATTACH=...`, `LINKNODE` records, and preserved SGROUP/COLLECTION blocks. Unknown CTAB lines raise `V3000ParseError` in strict mode and are preserved in non-strict mode.
