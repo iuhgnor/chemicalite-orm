@@ -4,6 +4,8 @@ from .markush import (
     RGroupDefinition,
     RGroupMember,
     RLogic,
+    SGroup,
+    StereoCollection,
     validate_v3000,
 )
 from .search import enable_chem_search, register_rdkit_functions
@@ -16,6 +18,8 @@ __all__ = [
     "RGroupDefinition",
     "RGroupMember",
     "RLogic",
+    "SGroup",
+    "StereoCollection",
     "enable_chem_search",
     "functions",
     "register_rdkit_functions",

@@ -401,8 +401,104 @@ print(updated.to_v3000())
 
 For more complex manual edits, parse a V3000 block exported from your sketcher with `MarkushStructure.from_v3000()`, edit it with these helpers, and call `to_v3000()`.
 
+### Structured query accessors
+
+Query atoms, bonds, subgroups and enhanced stereo collections have structured accessors:
+
+~~~python
+from chemicalite_orm import MarkushStructure
+
+structure = MarkushStructure.from_v3000(molfile)
+
+for atom in structure.atoms:
+    print(atom.atom_list, atom.not_atom_list, atom.generic_symbol)
+    print(atom.charge, atom.isotope, atom.attributes_dict)
+
+for bond in structure.bonds:
+    print(bond.is_query_bond, bond.is_any_bond, bond.topology)
+    print(bond.is_position_variation, bond.position_variation_endpoints)
+
+for sgroup in structure.sgroups:
+    print(sgroup.index, sgroup.sgroup_type, sgroup.atoms, sgroup.query_type)
+
+for collection in structure.collections:
+    print(collection.kind, collection.atoms)
+~~~
+
+- Atom-list symbols such as `[C,N,P]` are exposed through `atom.atom_list`.
+- NOT-list symbols such as `"NOT [N,O]"` are exposed through `atom.not_atom_list`.
+- Generic symbols `A`, `Q`, `X`, `*` etc. are exposed through `atom.generic_symbol`.
+- Query bond types 5–8 are exposed through `bond.is_query_bond`; `bond.is_any_bond` is true for type 8.
+- SGROUP lines are parsed into `SGroup` objects; COLLECTION lines are parsed into `StereoCollection` objects. The raw V3000 lines are still preserved for round-trip output.
+
+### RDKit enumerator and generalized matching
+
+`MarkushStructure` can bridge parsed V3000 queries to RDKit's advanced query APIs:
+
+~~~python
+from rdkit import Chem
+from chemicalite_orm import MarkushStructure
+
+structure = MarkushStructure.from_v3000(link_node_molfile)
+
+# RDKit molblock for the root CTAB (RGROUP blocks are not passed to RDKit)
+mol = structure.to_rdkit_mol(sanitize=False)
+
+# rdMolEnumerator: link nodes, position variation, repeat units
+bundle = structure.to_mol_bundle()   # rdkit.Chem.rdchem.MolBundle
+molecules = structure.enumerate()    # tuple of Chem.Mol
+
+# rdGeneralizedSubstruct matching
+extended = structure.to_extended_query()
+print(structure.has_substruct_match("OC1CCCC1"))
+print(structure.get_substruct_match("OC1CCCC1"))
+~~~
+
+RGROUP definition blocks are not supported by RDKit's enumerator/generalized matcher; those methods raise `V3000GenerationError` if the structure has R-group definitions.
+
+The same RDKit integration is available through the SQLAlchemy search API:
+
+~~~python
+from chemicalite_orm import register_rdkit_functions
+
+register_rdkit_functions(engine)  # required for ExtendedQueryMol
+
+# Generalized matching via RDKit's ExtendedQueryMol (full scan; no rdtree prefilter)
+rows = session.scalars(
+    Compound.has_substructure(structure.to_extended_query()).order_by(Compound.id)
+).all()
+
+# MolBundle is expanded to an OR of indexed member queries
+rows = session.scalars(
+    Compound.has_substructure(structure.to_mol_bundle()).order_by(Compound.id)
+).all()
+~~~
+
+`ExtendedQueryMol` queries require `register_rdkit_functions(engine)` (or a connection) and use a Python-backed SQLite UDF. `MolBundle` queries use the existing pattern-fingerprint index path for each member automatically; an empty bundle raises `ValueError`.
+
+### CXSMILES
+
+Parse and generate CXSMILES strings for supported RDKit features:
+
+~~~python
+from chemicalite_orm import MarkushStructure
+
+link = MarkushStructure.from_cxsmiles(
+    "OC1CCCC1 |LN:1:1.4.2.5|", name="link"
+)
+print(link.features)
+print(link.to_cxsmiles())
+
+pv = MarkushStructure.from_cxsmiles(
+    "CO*.C1=CC=NC=C1 |c:2,4,6,m:2:3.5.4|"
+)
+assert "position_variation" in pv.features
+~~~
+
+RDKit 2024.09 can read position variation from CXSMILES but cannot write it back; `to_cxsmiles()` raises `V3000GenerationError` for position variation in strict mode, and `to_cxsmiles(strict=False)` returns RDKit's lossy output. RGROUP definitions are always rejected by `to_cxsmiles()`.
+
 ### Round-trip and compatibility notes
 
 Supported V3000 content includes query atoms and atom lists, `R#`/`RGROUPS`, RGROUP blocks with `RLOGIC` and member CTABs, position variation `ENDPTS=(...) ATTACH=...`, `LINKNODE` records, and preserved SGROUP/COLLECTION blocks. Unknown CTAB lines raise `V3000ParseError` in strict mode and are preserved in non-strict mode.
 
-Parsing limits default to 10,000 atoms, 10,000 bonds and 1,000 R-group members; pass lower limits to `from_v3000` or `validate_v3000` when accepting untrusted files. V3000/RGROUP/RLOGIC dialects vary between vendors, so validate exported files against the target sketcher or search engine. For matching compounds against generic (non-Markush) queries, use `has_substructure()`; for full Markush R-group matching, use an external Markush engine.
+Parsing limits default to 10,000 atoms, 10,000 bonds and 1,000 R-group members; pass lower limits to `from_v3000` or `validate_v3000` when accepting untrusted files. V3000/RGROUP/RLOGIC dialects vary between vendors, so validate exported files against the target sketcher or search engine. For matching compounds against generic or RDKit advanced queries (link node, position variation), use `has_substructure()` with a `Chem.Mol`/SMARTS, `MolBundle`, or `ExtendedQueryMol`; for full Markush R-group matching, use an external Markush engine.

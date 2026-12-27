@@ -2,15 +2,17 @@
 
 from __future__ import annotations
 
+import functools
 import json
 import re
 from typing import Any, Union
 
-from sqlalchemy import LargeBinary, Select, bindparam, column, event, func, select, table, text
+from sqlalchemy import LargeBinary, Select, bindparam, column, event, func, or_, select, table, text
 from sqlalchemy.engine import Connection, Engine
 from sqlalchemy.orm import DeclarativeBase
 from rdkit import Chem
-from rdkit.Chem import MACCSkeys, rdFingerprintGenerator
+from rdkit.Chem import MACCSkeys, rdFingerprintGenerator, rdGeneralizedSubstruct
+from rdkit.Chem.rdchem import MolBundle
 
 from .types import Mol
 
@@ -85,6 +87,7 @@ def _fingerprint_sql(mol_expr: str, fp_type: str, bits: int, radius: int) -> str
 
 
 _RDKIT_UDF_NAME = "chemicalite_rdkit_is_substruct"
+_RDKIT_EXTENDED_UDF_NAME = "chemicalite_rdkit_extended_is_substruct"
 _MATCH_PARAM_SCALAR_FIELDS = (
     "aromaticMatchesConjugated",
     "maxMatches",
@@ -112,13 +115,11 @@ def _serialize_match_params(params: Chem.SubstructMatchParameters) -> str:
     return json.dumps(data, sort_keys=True)
 
 
-def _rdkit_is_substruct_udf(target_binary, query_binary, params_json):
-    if target_binary is None or query_binary is None:
-        return 0
-    target = Chem.Mol(bytes(target_binary))
-    query = Chem.Mol(bytes(query_binary))
-    params = Chem.SubstructMatchParameters()
+def _match_params_from_json(params_json):
+    if not params_json:
+        return None
     data = json.loads(params_json)
+    params = Chem.SubstructMatchParameters()
     for field in _MATCH_PARAM_SCALAR_FIELDS:
         if field in data:
             setattr(params, field, data[field])
@@ -126,22 +127,60 @@ def _rdkit_is_substruct_udf(target_binary, query_binary, params_json):
         value = data.get(field)
         if value:
             setattr(params, field, value)
+    return params
+
+
+def _rdkit_is_substruct_udf(target_binary, query_binary, params_json):
+    if target_binary is None or query_binary is None:
+        return 0
+    target = Chem.Mol(bytes(target_binary))
+    query = Chem.Mol(bytes(query_binary))
+    params = _match_params_from_json(params_json)
+    if params is None:
+        return int(target.HasSubstructMatch(query))
     return int(target.HasSubstructMatch(query, params))
+
+
+@functools.lru_cache(maxsize=16)
+def _load_extended_query(query_binary: bytes):
+    return rdGeneralizedSubstruct.ExtendedQueryMol(bytes(query_binary))
+
+
+def _rdkit_extended_is_substruct_udf(target_binary, query_binary, params_json):
+    if target_binary is None or query_binary is None:
+        return 0
+    target = Chem.Mol(bytes(target_binary))
+    extended = _load_extended_query(bytes(query_binary))
+    params = _match_params_from_json(params_json)
+    if params is None:
+        return int(
+            rdGeneralizedSubstruct.MolHasSubstructMatch(target, extended)
+        )
+    return int(
+        rdGeneralizedSubstruct.MolHasSubstructMatch(target, extended, params)
+    )
 
 
 def _register_rdkit_udf(dbapi_connection) -> None:
     dbapi_connection.create_function(
         _RDKIT_UDF_NAME, 3, _rdkit_is_substruct_udf, deterministic=True
     )
+    dbapi_connection.create_function(
+        _RDKIT_EXTENDED_UDF_NAME,
+        3,
+        _rdkit_extended_is_substruct_udf,
+        deterministic=True,
+    )
 
 
 def register_rdkit_functions(target) -> None:
     """Register RDKit SQL functions on a SQLAlchemy Engine or Connection.
 
-    Call this before using ``has_substructure(..., match_params=...)``.
-    The registered UDF applies RDKit's full ``SubstructMatchParameters``
-    (chirality, stereo, match limits, query-query matching and so on) to
-    candidate rows that passed the fingerprint prefilter.
+    Call this before using ``has_substructure(..., match_params=...)`` or
+    ``has_substructure(ExtendedQueryMol, ...)``. The registered UDFs apply
+    RDKit's ``SubstructMatchParameters`` (chirality, stereo, match limits,
+    query-query matching and so on) and RDKit's generalized substructure
+    matcher for link nodes and position variation queries.
     """
     if isinstance(target, Engine):
         @event.listens_for(target, "connect")
@@ -432,7 +471,12 @@ def enable_chem_search(
 
         def has_substructure(
             cls_,
-            submol_smiles: Union[str, Chem.Mol],
+            submol_smiles: Union[
+                str,
+                Chem.Mol,
+                MolBundle,
+                rdGeneralizedSubstruct.ExtendedQueryMol,
+            ],
             *,
             adjust: Union[bool, Chem.AdjustQueryParameters, None] = None,
             match_params: Union[Chem.SubstructMatchParameters, None] = None,
@@ -444,7 +488,12 @@ def enable_chem_search(
             fingerprints alone can produce false positives.
 
             ``submol_smiles`` may be a SMILES string or an RDKit molecule
-            (including one built from SMARTS). Pass ``adjust=True`` to apply
+            (including one built from SMARTS). A ``MolBundle`` (for example
+            from ``MarkushStructure.to_mol_bundle()``) is combined as an OR of
+            its member queries. An ``ExtendedQueryMol`` (for example from
+            ``MarkushStructure.to_extended_query()``) uses RDKit generalized
+            matching and requires :func:`register_rdkit_functions` on the
+            engine or connection. Pass ``adjust=True`` to apply
             RDKit's default :class:`~rdkit.Chem.AdjustQueryParameters`, or
             pass a configured parameters object to tune generic atoms/bonds,
             degree constraints, and ring constraints. The default,
@@ -458,6 +507,74 @@ def enable_chem_search(
             The returned condition supports ``where``, ``order_by`` and
             ``limit`` directly, or :meth:`select` for the whole query.
             """
+            if isinstance(submol_smiles, MolBundle):
+                members = list(submol_smiles)
+                if not members:
+                    raise ValueError("MolBundle query contains no molecules")
+                conditions = [
+                    has_substructure(
+                        cls_,
+                        member,
+                        adjust=adjust,
+                        match_params=match_params,
+                    )
+                    for member in members
+                ]
+                condition = or_(
+                    *[item._condition for item in conditions]
+                )
+
+                def build_bundle_select():
+                    stmt = _ChemSelect(cls).where(condition)
+                    stmt._chem_model = cls
+                    return stmt
+
+                return _ChemCondition(condition, build_bundle_select)
+
+            if isinstance(
+                submol_smiles, rdGeneralizedSubstruct.ExtendedQueryMol
+            ):
+                if adjust is not None:
+                    raise ValueError(
+                        "adjust is not supported for ExtendedQueryMol queries"
+                    )
+                match_params_json = (
+                    None
+                    if match_params is None
+                    else _serialize_match_params(match_params)
+                )
+                query_param = bindparam(
+                    "_chem_extended_query",
+                    value=submol_smiles.ToBinary(),
+                    type_=LargeBinary,
+                    unique=True,
+                )
+                params_param = bindparam(
+                    "_chem_extended_params",
+                    value=match_params_json,
+                    unique=True,
+                )
+
+                def extended_ids():
+                    src = cls.__table__.alias("_chem_src")
+                    return select(src.c[id_col]).where(
+                        func.chemicalite_rdkit_extended_is_substruct(
+                            func.mol_to_binary_mol(src.c[mol_col]),
+                            query_param,
+                            params_param,
+                        )
+                        == 1
+                    )
+
+                condition = id_column.in_(extended_ids())
+
+                def build_extended_select():
+                    stmt = _ChemSelect(cls).where(condition)
+                    stmt._chem_model = cls
+                    return stmt
+
+                return _ChemCondition(condition, build_extended_select)
+
             query_mol = _prepare_substructure_query(submol_smiles, adjust)
             match_params_json = (
                 None
