@@ -332,6 +332,53 @@ A reproducible comparison is available in `benchmarks/benchmark_bulk_import.py`:
 pixi run -e test python benchmarks/benchmark_bulk_import.py --count 2000 --repeat 3
 ```
 
+### Markush and V3000 query structures
+
+`MarkushStructure` is the main representation for Markush and advanced V3000 query structures. V3000 molfile is its canonical serialization format, while the original input text is preserved separately. It supports parsing/generation/validation, not Markush search.
+
+```python
+from rdkit import Chem
+from chemicalite_orm import MarkushStructure, RLogic
+
+query = MarkushStructure.from_smiles(
+    "[*:1]c1cccc(NC(=O)[*:2])n1",
+    rgroups={
+        1: ["*C", "*CC", "*c1ccccc1"],
+        2: ["*C", "*O"],
+    },
+    logic={1: RLogic(if_then=1, rest_h=True, occurrence="1-3")},
+    name="amide_markush",
+)
+molfile = query.to_v3000()
+
+parsed = MarkushStructure.from_v3000(molfile)
+print(parsed.features)
+print(parsed.validate())
+```
+
+Conventions:
+- In a scaffold, `[*:1]`, `[*:2]` atom-map dummies become V3000 `R#` atoms with `RGROUPS=(1 n)`.
+- In an R-group member fragment, a single `*` dummy marks the attachment point; it is removed and the neighboring atom receives `ATTCHPT=1`.
+- R-group definitions are written as V3000 `BEGIN RGROUP ... END RGROUP` blocks with `RLOGIC` and member CTABs.
+
+Immutable editing helpers:
+
+```python
+query = query.with_rgroup(2, ["*C", "*F"])
+query = query.with_position_variation_bond(7, [1, 5, 6], attach="ANY")
+query = query.with_link_node([1, 4, 2, 1, 2, 1, 5])
+```
+
+Supported V3000 content includes query atoms/atom lists (from RDKit Mol/SMARTS conversion), R`#`/`RGROUPS`, RGROUP blocks with RLOGIC and member CTABs, position variation `ENDPTS=(...) ATTACH=...`, LINKNODE records, and preserved SGROUP/COLLECTION blocks. Unknown CTAB lines are rejected in strict mode or preserved in non-strict mode. Parsing limits default to 10,000 atoms, 10,000 bonds and 1,000 R-group members and can be lowered via arguments.
+
+Use `validate_v3000(text)` to inspect a molfile without constructing a persistent object:
+
+```python
+report = validate_v3000(molfile)
+if not report.valid:
+    print(report.errors, report.warnings)
+```
+
 ## Notes
 
 - `molecule` accepts a SMILES string, an `rdkit.Chem.Mol`, or `None` when the column is nullable. Invalid SMILES raise `ValueError`.
