@@ -7,9 +7,18 @@ from typing import Any, Union
 from sqlalchemy import LargeBinary, Select, bindparam, column, event, func, select, table, text
 from sqlalchemy.orm import DeclarativeBase
 from rdkit import Chem
-from rdkit.Chem import rdFingerprintGenerator
+from rdkit.Chem import MACCSkeys, rdFingerprintGenerator
 
 from .types import Mol
+
+_FINGERPRINT_TYPES = (
+    "morgan",
+    "feat_morgan",
+    "layered",
+    "atom_pairs",
+    "topological_torsion",
+    "maccs",
+)
 
 
 def _quote(identifier: str) -> str:
@@ -22,6 +31,62 @@ def _query_bfp(fingerprint, bits: int) -> bytes:
     for bit in fingerprint.GetOnBits():
         payload[bit // 8] |= 1 << (bit % 8)
     return b"BFP\0" + bytes(payload)
+
+
+def _rdkit_query_fingerprint(mol, fp_type: str, bits: int, radius: int):
+    if fp_type == "morgan":
+        return rdFingerprintGenerator.GetMorganGenerator(
+            radius=radius, fpSize=bits
+        ).GetFingerprint(mol)
+    if fp_type == "feat_morgan":
+        return rdFingerprintGenerator.GetMorganGenerator(
+            radius=radius,
+            fpSize=bits,
+            atomInvariantsGenerator=(
+                rdFingerprintGenerator.GetMorganFeatureAtomInvGen()
+            ),
+        ).GetFingerprint(mol)
+    if fp_type == "layered":
+        return Chem.LayeredFingerprint(mol, fpSize=bits)
+    if fp_type == "atom_pairs":
+        return rdFingerprintGenerator.GetAtomPairGenerator(
+            fpSize=bits
+        ).GetFingerprint(mol)
+    if fp_type == "topological_torsion":
+        return rdFingerprintGenerator.GetTopologicalTorsionGenerator(
+            fpSize=bits
+        ).GetFingerprint(mol)
+    if fp_type == "maccs":
+        return MACCSkeys.GenMACCSKeys(mol)
+    raise ValueError(
+        f"fp_type must be one of {', '.join(_FINGERPRINT_TYPES)}"
+    )
+
+
+def _fingerprint_sql(mol_expr: str, fp_type: str, bits: int, radius: int) -> str:
+    if fp_type == "morgan":
+        return f"mol_morgan_bfp({mol_expr}, {radius}, {bits})"
+    if fp_type == "feat_morgan":
+        return f"mol_feat_morgan_bfp({mol_expr}, {radius}, {bits})"
+    if fp_type == "layered":
+        return f"mol_layered_bfp({mol_expr}, {bits})"
+    if fp_type == "atom_pairs":
+        return f"mol_atom_pairs_bfp({mol_expr}, {bits})"
+    if fp_type == "topological_torsion":
+        return f"mol_topological_torsion_bfp({mol_expr}, {bits})"
+    if fp_type == "maccs":
+        return f"mol_maccs_bfp({mol_expr})"
+    raise ValueError(
+        f"fp_type must be one of {', '.join(_FINGERPRINT_TYPES)}"
+    )
+
+
+def _metric_functions(metric: str):
+    if metric == "tanimoto":
+        return func.bfp_tanimoto, func.rdtree_tanimoto
+    if metric == "dice":
+        return func.bfp_dice, None
+    raise ValueError("metric must be 'tanimoto' or 'dice'")
 
 
 def _prepare_substructure_query(
@@ -78,6 +143,21 @@ class _ChemSelect(Select):
         stmt._chem_similarity_ordered = True
         return stmt
 
+    def with_similarity_score(self, label: str = "similarity"):
+        score = getattr(self, "_chem_score", None)
+        if score is None:
+            raise AttributeError(
+                "with_similarity_score() is only available for similar_to()"
+            )
+        if not isinstance(label, str) or not label:
+            raise ValueError("label must be a non-empty string")
+        stmt = self.add_columns(score().label(label))
+        stmt._chem_score = score
+        stmt._chem_id = self._chem_id
+        if getattr(self, "_chem_similarity_ordered", False):
+            stmt._chem_similarity_ordered = True
+        return stmt
+
 
 class _ChemCondition:
     """A chemical predicate that can also start an ORM query.
@@ -119,12 +199,18 @@ class _ChemCondition:
         """Order similarity matches by descending exact score, then id."""
         return self._select().order_by_similarity()
 
+    def with_similarity_score(self, label: str = "similarity"):
+        """Select model rows together with their similarity score."""
+        return self._select().with_similarity_score(label)
+
 
 def enable_chem_search(
     mol_col: str = "molecule",
     id_col: str = "id",
     fp_bits: int = 2048,
     fp_radius: int = 2,
+    fp_type: str = "morgan",
+    metric: str = "tanimoto",
 ):
     """Decorate a SQLAlchemy declarative model with chemical search helpers.
 
@@ -134,6 +220,10 @@ def enable_chem_search(
     ``rdtree`` virtual tables are created alongside the model's table and kept
     in sync by triggers on insert/update/delete. All column and table names
     are quoted, so reserved or unusual identifiers are safe to use.
+
+    ``fp_type`` selects the fingerprint stored in the similarity index
+    (morgan, feat_morgan, layered, atom_pairs, topological_torsion or maccs),
+    and ``metric`` selects the similarity metric (tanimoto or dice).
     """
     if not isinstance(mol_col, str) or not mol_col:
         raise ValueError("mol_col must be a non-empty string")
@@ -145,6 +235,14 @@ def enable_chem_search(
         raise ValueError("fp_bits must be a multiple of 8")
     if int(fp_radius) < 0:
         raise ValueError("fp_radius must be non-negative")
+    if fp_type not in _FINGERPRINT_TYPES:
+        raise ValueError(
+            f"fp_type must be one of {', '.join(_FINGERPRINT_TYPES)}"
+        )
+    if fp_type == "maccs" and int(fp_bits) != 168:
+        raise ValueError("fp_type='maccs' requires fp_bits=168")
+    if metric not in ("tanimoto", "dice"):
+        raise ValueError("metric must be 'tanimoto' or 'dice'")
 
     def decorator(cls: type[DeclarativeBase]):
         table_name = cls.__tablename__  # type: ignore[attr-defined]
@@ -238,15 +336,16 @@ def enable_chem_search(
             query_smiles: Union[str, Chem.Mol],
             threshold: float = 0.7,
         ) -> _ChemCondition:
-            """Rows with Morgan Tanimoto similarity >= ``threshold``.
+            """Rows with configured fingerprint similarity >= ``threshold``.
 
             ``query_smiles`` may be a SMILES string or an RDKit molecule.
-            ``rdtree_tanimoto`` performs an indexed threshold search on the
-            Morgan fingerprints; ``bfp_tanimoto`` is evaluated afterwards on
-            the candidate set so the returned rows are exact. To rank the
-            returned rows, use ``order_by_similarity()`` on the result. Many
-            query methods (``where``, ``order_by``, ``limit``, ...) are
-            available directly.
+            The model's ``fp_type`` and ``metric`` determine the fingerprint
+            and scoring function. Tanimoto uses ``rdtree_tanimoto`` to
+            pre-filter candidates; Dice scans the stored fingerprints. The
+            exact score is always verified on the candidate set. To rank
+            results, use ``order_by_similarity()``; use
+            ``with_similarity_score()`` to select the score alongside each
+            model row.
             """
             if isinstance(query_smiles, str):
                 if not query_smiles:
@@ -275,11 +374,10 @@ def enable_chem_search(
                 raise ValueError("threshold must be between 0 and 1")
             value = float(threshold)
             query_bfp = _query_bfp(
-                rdFingerprintGenerator.GetMorganGenerator(
-                    radius=radius, fpSize=bits
-                ).GetFingerprint(query_mol_obj),
+                _rdkit_query_fingerprint(query_mol_obj, fp_type, bits, radius),
                 bits,
             )
+            score_fn, prefilter_fn = _metric_functions(metric)
 
             def query_fp():
                 return bindparam(
@@ -287,14 +385,16 @@ def enable_chem_search(
                 )
 
             def matches():
-                exact = func.bfp_tanimoto(sim_index.c.fp, query_fp()) >= value
-                if value == 0.0:
+                exact = score_fn(sim_index.c.fp, query_fp()) >= value
+                if prefilter_fn is None or value == 0.0:
                     # rdtree_tanimoto omits candidates with zero shared bits.
                     # At threshold zero those still satisfy Tanimoto >= 0.
+                    # Dice has no rdtree MATCH access method, so it scans the
+                    # stored fingerprints.
                     return (exact,)
                 return (
                     sim_index.c.fp.op("MATCH")(
-                        func.rdtree_tanimoto(query_fp(), value)
+                        prefilter_fn(query_fp(), value)
                     ),
                     exact,
                 )
@@ -303,7 +403,7 @@ def enable_chem_search(
                 return select(sim_index.c.id).where(*matches())
 
             def score():
-                return func.bfp_tanimoto(sim_index.c.fp, query_fp())
+                return score_fn(sim_index.c.fp, query_fp())
 
             def build_select():
                 stmt = (
@@ -322,6 +422,15 @@ def enable_chem_search(
 
         cls.has_substructure = classmethod(has_substructure)  # type: ignore[attr-defined]
         cls.similar_to = classmethod(similar_to)  # type: ignore[attr-defined]
+        cls._chem_search_config = {  # type: ignore[attr-defined]
+            "table_name": table_name,
+            "mol_col": mol_col,
+            "id_col": id_col,
+            "fp_bits": bits,
+            "fp_radius": radius,
+            "fp_type": fp_type,
+            "metric": metric,
+        }
 
         @event.listens_for(cls.__table__, "after_create")
         def _create_index_tables(target, connection, **kw):
@@ -339,6 +448,7 @@ def enable_chem_search(
                 id_col=id_col,
                 bits=bits,
                 radius=radius,
+                fp_type=fp_type,
             )
 
         @event.listens_for(cls.__table__, "after_drop")
@@ -366,6 +476,7 @@ def enable_chem_search(
                 id_col=id_col,
                 bits=bits,
                 radius=radius,
+                fp_type=fp_type,
             )
 
         cls.rebuild_index = rebuild_index  # type: ignore[attr-defined]
@@ -393,14 +504,20 @@ def create_index_tables(
     id_col: str,
     bits: int,
     radius: int,
+    fp_type: str = "morgan",
 ) -> None:
     """Create rdtree index tables and triggers for ``table_name``."""
+    if fp_type not in _FINGERPRINT_TYPES:
+        raise ValueError(
+            f"fp_type must be one of {', '.join(_FINGERPRINT_TYPES)}"
+        )
     str_table, sim_table = _index_names(table_name)
     table_q = _quote(table_name)
     str_q = _quote(str_table)
     sim_q = _quote(sim_table)
     mol_q = _quote(mol_col)
     id_q = _quote(id_col)
+    sim_expr = _fingerprint_sql(f"NEW.{mol_q}", fp_type, bits, radius)
 
     # Rebuilds can change fp_bits/fp_radius. Remove the old triggers so the
     # new definitions cannot be skipped by CREATE TRIGGER IF NOT EXISTS.
@@ -428,7 +545,7 @@ def create_index_tables(
                 WHERE NEW.{mol_q} IS NOT NULL;
 
                 INSERT INTO {sim_q}(id, fp)
-                SELECT NEW.{id_q}, mol_morgan_bfp(NEW.{mol_q}, {radius}, {bits})
+                SELECT NEW.{id_q}, {sim_expr}
                 WHERE NEW.{mol_q} IS NOT NULL;
             END;
         """)
@@ -458,7 +575,7 @@ def create_index_tables(
                 WHERE NEW.{mol_q} IS NOT NULL;
 
                 INSERT INTO {sim_q}(id, fp)
-                SELECT NEW.{id_q}, mol_morgan_bfp(NEW.{mol_q}, {radius}, {bits})
+                SELECT NEW.{id_q}, {sim_expr}
                 WHERE NEW.{mol_q} IS NOT NULL;
             END;
         """)
@@ -473,12 +590,18 @@ def rebuild_index_tables(
     id_col: str,
     bits: int,
     radius: int,
+    fp_type: str = "morgan",
 ) -> None:
     """Drop and repopulate the rdtree index tables from ``table_name``.
 
     ``rdtree`` does not accept ``INSERT ... SELECT`` (the engine reports
-    ``constraint failed``), so rows are inserted one at a time.
+    ``constraint failed``), so rows are inserted one at a time through
+    executemany.
     """
+    if fp_type not in _FINGERPRINT_TYPES:
+        raise ValueError(
+            f"fp_type must be one of {', '.join(_FINGERPRINT_TYPES)}"
+        )
     str_table, sim_table = _index_names(table_name)
     table_q = _quote(table_name)
     str_q = _quote(str_table)
@@ -499,6 +622,7 @@ def rebuild_index_tables(
             id_col=id_col,
             bits=bits,
             radius=radius,
+            fp_type=fp_type,
         )
 
         rows = connection.execute(
@@ -523,7 +647,7 @@ def rebuild_index_tables(
             connection.execute(
                 text(
                     f"INSERT INTO {sim_q}(id, fp) "
-                    f"VALUES (:rowid, mol_morgan_bfp(:mol, {radius}, {bits}))"
+                    f"VALUES (:rowid, {_fingerprint_sql(':mol', fp_type, bits, radius)})"
                 ),
                 sim_rows,
             )

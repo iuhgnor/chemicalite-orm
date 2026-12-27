@@ -172,9 +172,36 @@ with SessionLocal() as session:
     ).all()
 ```
 
-By default this uses Morgan fingerprints (radius 2, 2048 bits) and Tanimoto similarity. `rdtree_tanimoto` performs the indexed threshold search and `bfp_tanimoto` verifies candidates so that results are exact. `order_by_similarity()` orders matches in SQL by descending exact score, with ties broken by ascending `id`; a subsequent `limit()` therefore returns the true top N. It is available only on queries produced by `similar_to()`. Without it, `.order_by()` can still be used like any other query.
+By default this uses Morgan fingerprints (radius 2, 2048 bits) and Tanimoto similarity. The fingerprint and metric are configured on the model:
 
-The similarity query fingerprint is computed once in Python and passed to SQLite as a bound parameter, avoiding a call to `mol_from_smiles` and `mol_morgan_bfp` for every candidate. Ranking reads the fingerprint already stored in the index table.
+```python
+@enable_chem_search(
+    fp_type="feat_morgan",
+    fp_bits=2048,
+    fp_radius=2,
+    metric="dice",
+)
+class Compound(Base):
+    ...
+```
+
+Supported `fp_type` values are `morgan` (default), `feat_morgan`, `layered`, `atom_pairs`, `topological_torsion` and `maccs` (which requires `fp_bits=168`). Supported metrics are `tanimoto` (default) and `dice`. Tanimoto uses `rdtree_tanimoto` for indexed pre-filtering; Dice has no rdtree access method, so it scans the stored similarity fingerprints and applies exact `bfp_dice` scoring. `order_by_similarity()` orders matches in SQL by descending exact score, with ties broken by ascending `id`; a subsequent `limit()` therefore returns the true top N. It is available only on queries produced by `similar_to()`. Without it, `.order_by()` can still be used like any other query.
+
+To return the exact similarity score together with each model row:
+
+```python
+rows = session.execute(
+    Compound.similar_to("CCO", 0.2)
+    .with_similarity_score()
+    .order_by_similarity()
+).all()
+for compound, score in rows:
+    print(compound.name, score)
+```
+
+`with_similarity_score(label="score")` customizes the result column label. It is available on `similar_to()` queries, including after `.where()` chaining.
+
+The similarity query fingerprint is computed once in Python from the configured fingerprint type and passed to SQLite as a bound parameter, avoiding recomputing fingerprints for every candidate. Ranking reads the fingerprint already stored in the index table.
 
 ![Search results](./examples/images/5.png)
 
@@ -184,8 +211,8 @@ The similarity query fingerprint is computed once in Python and passed to SQLite
 - Substructure and similarity search validate their inputs. `threshold` must be between `0.0` and `1.0`.
 - `id_col` must be the model's single-column integer primary key. Missing or incompatible configured columns raise `ValueError` when the model is defined.
 - `enable_chem_search` creates the index tables and triggers automatically. Do not modify `str_idx_*` or `sim_idx_*` by hand.
-- A similarity threshold of `0.0` includes every indexed molecule, including zero-similarity matches. Because ChemicaLite's `rdtree_tanimoto` omits zero-similarity rows, this case scans all similarity fingerprints instead of using the index prefilter; use a positive threshold when index acceleration matters.
-- Changing `fp_bits` or `fp_radius` requires an index rebuild. Set the new values on `@enable_chem_search`, then call `rebuild_index`; this also updates the triggers to the new configuration. Dropping the model table with SQLAlchemy metadata also removes its index tables.
+- A similarity threshold of `0.0` includes every indexed molecule, including zero-similarity matches. Because ChemicaLite's `rdtree_tanimoto` omits zero-similarity rows, this case scans all similarity fingerprints instead of using the index prefilter; Dice similarity also scans stored fingerprints because rdtree has no Dice access method. Use Tanimoto with a positive threshold when index acceleration matters.
+- Changing `fp_bits`, `fp_radius` or `fp_type` requires an index rebuild. Set the new values on `@enable_chem_search`, then call `rebuild_index`; this also updates the triggers to the new configuration. Dropping the model table with SQLAlchemy metadata also removes its index tables.
 - `rebuild_index` expects a SQLAlchemy `Connection` and skips records with a `NULL` molecule.
 - `fp_bits` must be a multiple of 8, a constraint of ChemicaLite's `rdtree`. An invalid value raises `ValueError` when the model is defined.
 
