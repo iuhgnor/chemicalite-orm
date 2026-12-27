@@ -3,14 +3,14 @@
 Function names follow the names registered by the ``chemicalite`` SQLite
 extension (2024.05.1). ``mol_prop_list`` and ``mol_replace_substructs`` are
 virtual-table modules in the extension rather than scalar functions, so they
-are intentionally not exposed as scalar GenericFunctions.
+are exposed as table-valued helpers below instead of scalar GenericFunctions.
 
 RDKit ``Mol`` and fingerprint objects passed as arguments are coerced to the
 corresponding ``Mol``/``Bfp`` column types before binding.
 """
 
 from rdkit import Chem
-from sqlalchemy import type_coerce
+from sqlalchemy import column, type_coerce
 from sqlalchemy.dialects.sqlite import BLOB
 from sqlalchemy.sql import functions
 from sqlalchemy.types import TEXT, Float, Integer
@@ -143,9 +143,9 @@ def _make_function(name, return_type, doc):
         )
 
     attributes["__init__"] = __init__
-    docs = []
-    if doc is not None:
-        docs.append(doc)
+    docs = [doc]
+    if doc is None:
+        docs = [f"Wrapper for the ChemicaLite SQL function ``{name}``."]
     if return_type is not None:
         attributes["type"] = return_type
         type_str = f"{return_type.__module__}.{return_type.__name__}"
@@ -159,3 +159,45 @@ for _name, _return_type, _doc in _FUNCTIONS:
     globals()[_name] = _make_function(_name, _return_type, _doc)
 
 del _name, _return_type, _doc
+
+_TABLE_FUNCTIONS = {}
+
+
+def _table_function(name):
+    cls = _TABLE_FUNCTIONS.get(name)
+    if cls is None:
+        cls = _make_function(
+            name, None, f"ChemicaLite virtual table module ``{name}``."
+        )
+        _TABLE_FUNCTIONS[name] = cls
+    return cls
+
+
+def mol_prop_list(molecule):
+    """Return the ``mol_prop_list`` table-valued function for a molecule.
+
+    The returned alias exposes a ``property`` column::
+
+        props = mol_prop_list(mol_from_smiles("CCO"))
+        session.scalars(select(props.c.property)).all()
+    """
+    return _table_function("mol_prop_list")(molecule).table_valued(
+        column("property", TEXT)
+    )
+
+
+def mol_replace_substructs(molecule, substructure, replacement):
+    """Return the ``mol_replace_substructs`` table-valued function.
+
+    The returned alias exposes a ``result`` column typed as :class:`Mol`::
+
+        replaced = mol_replace_substructs(
+            mol_from_smiles("CCO"),
+            mol_from_smiles("C"),
+            mol_from_smiles("N"),
+        )
+        session.scalars(select(replaced.c.result)).all()
+    """
+    return _table_function("mol_replace_substructs")(
+        molecule, substructure, replacement
+    ).table_valued(column("result", Mol))

@@ -242,6 +242,31 @@ The similarity query fingerprint is computed once in Python from the configured 
 
 ![Search results](./examples/images/5.png)
 
+### SQL function helpers
+
+`chemicalite_orm.functions` exposes ChemicaLite scalar functions as SQLAlchemy expressions, coercing RDKit `Mol` and fingerprint arguments automatically, and exposes the two virtual-table modules as table-valued helpers:
+
+```python
+from chemicalite_orm.functions import (
+    mol_from_smiles,
+    mol_prop_list,
+    mol_replace_substructs,
+)
+
+with SessionLocal() as session:
+    props = mol_prop_list(mol_from_smiles("CCO"))
+    property_names = session.scalars(select(props.c.property)).all()
+
+    replaced = mol_replace_substructs(
+        mol_from_smiles("CCO"),
+        mol_from_smiles("C"),
+        mol_from_smiles("N"),
+    )
+    products = session.scalars(select(replaced.c.result)).all()
+```
+
+`mol_prop_list(...)` yields a `property` text column; `mol_replace_substructs(...)` yields a typed `Mol` `result` column. Scalar wrappers include their return type and a docstring.
+
 ### Query chaining helpers
 
 The conditions returned by `has_substructure()` and `similar_to()` also expose common `Select` chaining directly:
