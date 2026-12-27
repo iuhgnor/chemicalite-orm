@@ -96,8 +96,62 @@ def test_rgroup_structures_reject_rdkit_advanced_operations():
     ):
         with pytest.raises(V3000GenerationError, match="RGROUP"):
             operation()
-    with pytest.raises(V3000GenerationError, match="RGROUP"):
-        structure.has_substruct_match("CCO")
+    assert structure.has_substruct_match("Cc1ccccc1") is True
+    assert structure.has_substruct_match("Oc1ccccc1") is False
+    assert structure.get_substruct_match("Cc1ccccc1") is not None
+
+
+def test_expand_rgroups_and_rest_h():
+    from chemicalite_orm import RLogic
+
+    structure = MarkushStructure.from_smiles(
+        "[*:1]c1ccccc1", rgroups={1: ["*C", "*O"]}
+    )
+    expanded = structure.expand_rgroups()
+    assert sorted(Chem.MolToSmiles(mol) for mol in expanded) == [
+        "Cc1ccccc1",
+        "Oc1ccccc1",
+    ]
+    with_rest_h = structure.expand_rgroups(include_rest_h=True)
+    assert sorted(Chem.MolToSmiles(mol) for mol in with_rest_h) == [
+        "Cc1ccccc1",
+        "Oc1ccccc1",
+        "c1ccccc1",
+    ]
+    assert structure.has_substruct_match("c1ccccc1") is False
+    assert structure.has_substruct_match("c1ccccc1", include_rest_h=True) is True
+    assert structure.get_substruct_match("Oc1ccccc1") is not None
+    with pytest.raises(V3000GenerationError, match="exceeding"):
+        structure.expand_rgroups(max_structures=1)
+
+    rest_h_logic = MarkushStructure.from_smiles(
+        "[*:1]c1ccccc1",
+        rgroups={1: ["*C"]},
+        logic={1: RLogic(rest_h=True)},
+    )
+    assert sorted(
+        Chem.MolToSmiles(mol) for mol in rest_h_logic.expand_rgroups()
+    ) == ["Cc1ccccc1", "c1ccccc1"]
+
+    two_labels = MarkushStructure.from_smiles(
+        "[*:1]c1ccc([*:2])cc1",
+        rgroups={1: ["*C", "*O"], 2: ["*N"]},
+    )
+    assert sorted(
+        Chem.MolToSmiles(mol) for mol in two_labels.expand_rgroups()
+    ) == ["Cc1ccc(N)cc1", "Nc1ccc(O)cc1"]
+
+
+def test_expand_rgroups_rejects_complex_rlogic():
+    from chemicalite_orm import RLogic
+
+    structure = MarkushStructure.from_smiles(
+        "[*:1]c1ccccc1",
+        rgroups={1: ["*C"]},
+        logic={1: RLogic(if_then=1, rest_h=True, occurrence="1-3")},
+    )
+    with pytest.raises(V3000GenerationError, match="RLOGIC"):
+        structure.expand_rgroups()
 
 
 def test_sql_has_substructure_accepts_extended_query(session):
