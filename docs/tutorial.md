@@ -203,7 +203,7 @@ for compound, score in rows:
 
 The similarity query fingerprint is computed once in Python from the configured fingerprint type and passed to SQLite as a bound parameter, avoiding recomputing fingerprints for every candidate. Ranking reads the fingerprint already stored in the index table.
 
-![Search results](../examples/images/5.png)
+![Search results](./images/5.png)
 
 ## SQL function helpers
 
